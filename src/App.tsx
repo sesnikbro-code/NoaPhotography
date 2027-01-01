@@ -1,5 +1,6 @@
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { APP_VERSION, CHANGELOG, TIPS, type TipKey } from "./news";
+import { HELP, type HelpTopic } from "./help";
 
 /* ---------- סוגי נתונים ---------- */
 
@@ -1769,6 +1770,105 @@ function PdfSheet({
   );
 }
 
+const OpenHelp = createContext<(topic: HelpTopic | "all") => void>(() => undefined);
+
+// העיגול קטן, אבל אזור הלחיצה בגודל אצבע
+function HelpButton({ topic, light }: { topic: HelpTopic | "all"; light?: boolean }) {
+  const open = useContext(OpenHelp);
+  return (
+    <button
+      type="button"
+      aria-label={topic === "all" ? "הסברים" : `הסבר: ${HELP[topic].title}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        open(topic);
+      }}
+      className="w-11 h-11 -my-2.5 inline-flex items-center justify-center shrink-0 rounded-full focus:outline-none focus-visible:ring-2 focus-visible:ring-[#5B2BB5]"
+    >
+      <span
+        aria-hidden
+        className={`w-6 h-6 rounded-full flex items-center justify-center font-extrabold text-base leading-none ${
+          light ? "bg-[#FFD84A] text-[#2A1052]" : "bg-[#5B2BB5] text-white"
+        }`}
+      >
+        !
+      </span>
+    </button>
+  );
+}
+
+function TitleWithHelp({ topic, children }: { topic: HelpTopic; children: React.ReactNode }) {
+  return (
+    <div className="flex items-center gap-1">
+      <h2 className={titleClass}>{children}</h2>
+      <HelpButton topic={topic} />
+    </div>
+  );
+}
+
+function HelpSheet({
+  topic,
+  onTopic,
+  onClose,
+}: {
+  topic: HelpTopic | "all";
+  onTopic: (t: HelpTopic | "all") => void;
+  onClose: () => void;
+}) {
+  const help = topic === "all" ? null : HELP[topic];
+  return (
+    <div
+      className="fixed inset-0 z-[55] bg-[#1B0A36]/60 flex items-end sm:items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="הסבר"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl p-5 w-full max-w-md max-h-[85vh] overflow-y-auto space-y-4">
+        <h2 className="font-bold text-2xl">{help ? help.title : "מה תרצי לדעת?"}</h2>
+        {help ? (
+          <>
+            <ol className="space-y-3">
+              {help.steps.map((step, i) => (
+                <li key={step} className="flex gap-3">
+                  <span className="w-7 h-7 shrink-0 rounded-full bg-[#ECE7F5] text-[#2A1052] font-bold flex items-center justify-center">
+                    {i + 1}
+                  </span>
+                  <span className="pt-0.5">{step}</span>
+                </li>
+              ))}
+            </ol>
+            {help.note && <p className="bg-[#FFF3C4] rounded-xl p-3 text-[15px]">{help.note}</p>}
+          </>
+        ) : (
+          <div className="space-y-2">
+            {(Object.keys(HELP) as HelpTopic[]).map((key) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => onTopic(key)}
+                className={`${softBtn} w-full !justify-start text-start !text-base`}
+              >
+                {HELP[key].title}
+              </button>
+            ))}
+          </div>
+        )}
+        <div className="flex gap-2">
+          <button type="button" autoFocus onClick={onClose} className={`${darkBtn} flex-1`}>
+            הבנתי
+          </button>
+          {help && (
+            <button type="button" onClick={() => onTopic("all")} className={softBtn}>
+              כל ההסברים
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const PINK = "bg-[#FF3D7F] text-white rounded-2xl shadow-[0_6px_18px_rgba(255,61,127,.45)]";
 
 function TipBubble(props: { title: string; text: string; onGo?: () => void; onClose: () => void }) {
@@ -1877,7 +1977,7 @@ function DailyBackups({ current, onRestore }: { current: AppData; onRestore: (da
 
   return (
     <section className={cardClass}>
-      <h2 className={titleClass}>גיבוי יומי אוטומטי</h2>
+      <TitleWithHelp topic="backup">גיבוי יומי אוטומטי</TitleWithHelp>
       <p className="text-[15px] text-[#62557A]">
         בפתיחה הראשונה בכל יום נשמר עותק, ונשארים {SNAPSHOT_DAYS} הימים האחרונים. העותקים נמצאים בטלפון הזה, ולכן לא עוזרים אם
         הטלפון אבד.
@@ -1930,7 +2030,7 @@ function BusinessSettings({
   return (
     <section className={`${cardClass} md:col-span-2`}>
       <div>
-        <h2 className={titleClass}>העסק והלוגו</h2>
+        <TitleWithHelp topic="logo">העסק והלוגו</TitleWithHelp>
         <p className="text-[15px] text-[#62557A]">מופיעים בראש כל הצעה וחוזה שיוצאים כ־PDF.</p>
       </div>
       <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
@@ -2418,7 +2518,10 @@ function ImportReview({
     >
       <div className="max-w-3xl mx-auto p-4 space-y-4">
         <div>
-          <h2 className="font-bold text-2xl">נקראו {items.length} קבצים</h2>
+          <div className="flex items-center gap-1">
+            <h2 className="font-bold text-2xl">נקראו {items.length} קבצים</h2>
+            <HelpButton topic="review" />
+          </div>
           <p className="text-[15px] text-[#62557A]">כדאי לעבור על הפרטים ולסמן מה נסגר. אפשר לסמן גם אחר כך, מתוך כרטיס הלקוח.</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -2559,7 +2662,7 @@ function HistoryBox({
     <section className={`${cardClass} md:col-span-2`}>
       <div className="flex items-start justify-between gap-3 flex-wrap">
         <div>
-          <h2 className={titleClass}>היסטוריית הצעות</h2>
+          <TitleWithHelp topic="history">היסטוריית הצעות</TitleWithHelp>
           <p className="text-[15px] text-[#62557A]">
             {history.length === 1
               ? "זו ההצעה היחידה ללקוח הזה."
@@ -2671,7 +2774,7 @@ function PaymentsBox({
 
   return (
     <section className={cardClass}>
-      <h2 className={titleClass}>חוזה ותשלומים</h2>
+      <TitleWithHelp topic="deal">חוזה ותשלומים</TitleWithHelp>
       <div className="grid grid-cols-3 gap-2">
         {(
           [
@@ -3024,7 +3127,7 @@ function ClientScreen({
 
       <main className="max-w-5xl mx-auto px-4 py-5 grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
         <section className={cardClass}>
-          <h2 className={titleClass}>הצעת המחיר</h2>
+          <TitleWithHelp topic="quote">הצעת המחיר</TitleWithHelp>
           {c.stillPhotographers * c.stillPrice > 0 && (
             <Row label={`סטילס (צלמים: ${c.stillPhotographers})`} value={money(c.stillPhotographers * c.stillPrice)} />
           )}
@@ -3184,6 +3287,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
 
   const { clients, expenses } = data;
 
+  const [help, setHelp] = useState<HelpTopic | "all" | null>(null);
   const [drafts, setDrafts] = useState(readDrafts);
   const [tipsSeen, setTipsSeen] = useState(() => readLocal<string[]>("bizmanage-tips-seen", []));
   const [seenVersion, setSeenVersion] = useState(() => readLocal("bizmanage-seen-version", ""));
@@ -3195,6 +3299,13 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       return next;
     });
   }, []);
+  const openHelp = useCallback(
+    (topic: HelpTopic | "all") => {
+      markTip("help");
+      setHelp(topic);
+    },
+    [markTip],
+  );
   const closeNews = () => {
     writeLocal("bizmanage-seen-version", APP_VERSION);
     setSeenVersion(APP_VERSION);
@@ -3286,11 +3397,12 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   }, [saveNow]);
 
   // כפתור החזרה של הטלפון סוגר את החלון העליון במקום לצאת מהאפליקציה
-  const layers = useRef({ message: false, form: false, client: false, review: false });
+  const layers = useRef({ message: false, form: false, client: false, review: false, help: false });
   const backGuard = useRef(false);
-  const anyLayer = message !== null || form !== null || openId !== null || importItems !== null;
+  const anyLayer = message !== null || form !== null || openId !== null || importItems !== null || help !== null;
   useEffect(() => {
     busy.current =
+      help !== null ||
       message !== null ||
       form !== null ||
       importItems !== null ||
@@ -3303,7 +3415,13 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     if (form === null) setDrafts(readDrafts());
   }, [form]);
   useEffect(() => {
-    layers.current = { message: message !== null, form: form !== null, client: openId !== null, review: importItems !== null };
+    layers.current = {
+      message: message !== null,
+      form: form !== null,
+      client: openId !== null,
+      review: importItems !== null,
+      help: help !== null,
+    };
     if (!anyLayer || backGuard.current) return;
     try {
       history.pushState({ bizmanage: true }, "");
@@ -3311,17 +3429,18 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     } catch {
       /* דפדפן שחוסם היסטוריה: כפתורי הסגירה במסך ממשיכים לעבוד */
     }
-  }, [message, form, openId, importItems, anyLayer]);
+  }, [message, form, openId, importItems, help, anyLayer]);
   useEffect(() => {
     const closeTop = () => {
-      if (layers.current.message) setMessage(null);
+      if (layers.current.help) setHelp(null);
+      else if (layers.current.message) setMessage(null);
       else if (layers.current.form) setForm(null);
       else if (layers.current.client) setOpenId(null);
     };
     const onPop = () => {
       backGuard.current = false;
-      const { message: inMessage, form: inForm, review } = layers.current;
-      if (review && !inMessage && !inForm) {
+      const { message: inMessage, form: inForm, review, help: inHelp } = layers.current;
+      if (review && !inMessage && !inForm && !inHelp) {
         // יבוא נסגר רק בכפתורים שלו, כדי שלא יאבד בלחיצת חזרה
         history.pushState({ bizmanage: true }, "");
         backGuard.current = true;
@@ -3713,663 +3832,701 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   };
 
   return (
-    <div
-      dir="rtl"
-      lang="he"
-      className="min-h-screen bg-[#F3F0F8] text-[#22103F] text-base"
-      style={{ fontFamily: "Heebo, Assistant, 'Segoe UI', Arial, sans-serif", colorScheme: "light" }}
-    >
-      {toastMessage && (
-        <div
-          role="status"
-          className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-max max-w-[90vw] text-center bg-[#22103F] text-white text-[15px] px-4 py-3 rounded-xl shadow-lg"
-        >
-          {toastMessage}
-        </div>
-      )}
-      {message?.pdf && (
-        <PdfSheet
-          message={message}
-          pdf={message.pdf}
-          businesses={data.businesses}
-          businessId={data.businessId}
-          onBusiness={(id) => update({ businessId: id })}
-          onLogo={setLogo}
-          onSave={saveAs}
-          onText={() => setMessage({ ...message, pdf: undefined })}
-          onClose={() => setMessage(null)}
-        />
-      )}
-      {message && !message.pdf && <MessageSheet message={message} onClose={() => setMessage(null)} onCopy={copyText} />}
-      {form && (
-        <ClientForm
-          key={`form-${form.client.id}`}
-          initial={form.client}
-          isNew={form.isNew}
-          onSave={saveClient}
-          onDraft={onDraft}
-          onCancel={() => {
-            removeDraft(form.client.id);
-            setForm(null);
-          }}
-        />
-      )}
+    <OpenHelp.Provider value={openHelp}>
+      {" "}
+      <div
+        dir="rtl"
+        lang="he"
+        className="min-h-screen bg-[#F3F0F8] text-[#22103F] text-base"
+        style={{ fontFamily: "Heebo, Assistant, 'Segoe UI', Arial, sans-serif", colorScheme: "light" }}
+      >
+        {help && <HelpSheet topic={help} onTopic={setHelp} onClose={() => setHelp(null)} />}
+        {toastMessage && (
+          <div
+            role="status"
+            className="fixed top-4 left-1/2 -translate-x-1/2 z-[60] w-max max-w-[90vw] text-center bg-[#22103F] text-white text-[15px] px-4 py-3 rounded-xl shadow-lg"
+          >
+            {toastMessage}
+          </div>
+        )}
+        {message?.pdf && (
+          <PdfSheet
+            message={message}
+            pdf={message.pdf}
+            businesses={data.businesses}
+            businessId={data.businessId}
+            onBusiness={(id) => update({ businessId: id })}
+            onLogo={setLogo}
+            onSave={saveAs}
+            onText={() => setMessage({ ...message, pdf: undefined })}
+            onClose={() => setMessage(null)}
+          />
+        )}
+        {message && !message.pdf && <MessageSheet message={message} onClose={() => setMessage(null)} onCopy={copyText} />}
+        {form && (
+          <ClientForm
+            key={`form-${form.client.id}`}
+            initial={form.client}
+            isNew={form.isNew}
+            onSave={saveClient}
+            onDraft={onDraft}
+            onCancel={() => {
+              removeDraft(form.client.id);
+              setForm(null);
+            }}
+          />
+        )}
 
-      {seenVersion !== APP_VERSION && !demo && !form && !message && <WhatsNew since={seenVersion} onClose={closeNews} />}
+        {seenVersion !== APP_VERSION && !demo && !form && !message && <WhatsNew since={seenVersion} onClose={closeNews} />}
 
-      {importItems && !form && (
-        <ImportReview
-          items={importItems}
-          onChange={(change) => setImportItems((prev) => prev && change(prev))}
-          onSave={saveImport}
-          onCancel={() => setImportItems(null)}
-          askAI={askAI}
-          showToast={showToast}
-        />
-      )}
-      {importProgress && (
-        <div role="status" className="fixed inset-0 z-50 bg-[#1B0A36]/60 flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl p-6 w-full max-w-xs space-y-3 text-center">
-            <p className="font-bold text-lg">
-              קורא קובץ {Math.min(importProgress.done + 1, importProgress.total)} מתוך {importProgress.total}
-            </p>
-            <div className="h-2 rounded-full bg-[#ECE7F5] overflow-hidden">
-              <div className="h-full bg-[#5B2BB5]" style={{ width: `${(importProgress.done / importProgress.total) * 100}%` }} />
+        {importItems && !form && (
+          <ImportReview
+            items={importItems}
+            onChange={(change) => setImportItems((prev) => prev && change(prev))}
+            onSave={saveImport}
+            onCancel={() => setImportItems(null)}
+            askAI={askAI}
+            showToast={showToast}
+          />
+        )}
+        {importProgress && (
+          <div role="status" className="fixed inset-0 z-50 bg-[#1B0A36]/60 flex items-center justify-center p-4">
+            <div className="bg-white rounded-2xl p-6 w-full max-w-xs space-y-3 text-center">
+              <p className="font-bold text-lg">
+                קורא קובץ {Math.min(importProgress.done + 1, importProgress.total)} מתוך {importProgress.total}
+              </p>
+              <div className="h-2 rounded-full bg-[#ECE7F5] overflow-hidden">
+                <div
+                  className="h-full bg-[#5B2BB5]"
+                  style={{ width: `${(importProgress.done / importProgress.total) * 100}%` }}
+                />
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
 
-      {openedClient ? (
-        <ClientScreen
-          key={openedClient.id}
-          history={clients
-            .filter((x) => x.id === openedClient.id || isSameCustomer(x, openedClient))
-            .sort((a, b) => (dealDate(a) < dealDate(b) ? 1 : -1))}
-          onOpen={setOpenId}
-          onNewQuote={() => newQuoteFor(openedClient)}
-          client={openedClient}
-          today={today}
-          sameDay={
-            openedClient.eventDate
-              ? clients.filter((x) => x.id !== openedClient.id && x.eventDate === openedClient.eventDate).map((x) => x.name)
-              : []
-          }
-          templates={{ quote: data.quoteTemplate, contract: data.contractTemplate }}
-          onUpdate={(patch) => updateClient(openedClient.id, patch)}
-          onSend={setMessage}
-          onEdit={() => editClient(openedClient)}
-          onBack={() => setOpenId(null)}
-          onDelete={() => {
-            deleteFile(openedClient.fileId);
-            setOpenId(null);
-            setData((prev) => ({ ...prev, clients: prev.clients.filter((x) => x.id !== openedClient.id) }));
-          }}
-          onOpenFile={() => openStoredFile(openedClient.fileId, openedClient.sourceFile)}
-          showToast={showToast}
-        />
-      ) : (
-        <div className={lead ? "pb-48" : "pb-28"}>
-          <header className="bg-[#2A1052] text-white">
-            <div className="max-w-5xl mx-auto px-4 pt-5 pb-5 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm text-[#DCD2EE]">
-                  BizManage • גרסה {APP_VERSION}
-                  {demo && " • הדמיה עם נתוני דוגמה"}
-                </p>
-                <h1 className="text-2xl sm:text-3xl font-bold leading-tight">{titles[activeTab]}</h1>
-              </div>
-              <button
-                type="button"
-                onClick={() => setForm({ client: emptyClient(), isNew: true })}
-                className={`${button} bg-white text-[#2A1052] shrink-0`}
-              >
-                + לקוח חדש
-              </button>
-            </div>
-          </header>
-
-          <main className="max-w-5xl mx-auto px-4 py-5 space-y-4">
-            {saveFailed && (
-              <div role="alert" className="bg-[#FBEAEB] text-[#8E1720] font-semibold p-4 rounded-2xl">
-                הנתונים לא נשמרים במכשיר הזה. כדאי להוריד גיבוי בלשונית הדוחות לפני שסוגרים.
-              </div>
-            )}
-
-            {(activeTab === "today" || activeTab === "clients") &&
-              openDrafts.map((d) => (
-                <div key={d.id} className="bg-[#FFF3C4] rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
-                  <p>
-                    {d.isNew ? "הצעה שלא נשמרה" : "עריכה שלא נשמרה"}: <strong>{d.name || "בלי שם"}</strong>
+        {openedClient ? (
+          <ClientScreen
+            key={openedClient.id}
+            history={clients
+              .filter((x) => x.id === openedClient.id || isSameCustomer(x, openedClient))
+              .sort((a, b) => (dealDate(a) < dealDate(b) ? 1 : -1))}
+            onOpen={setOpenId}
+            onNewQuote={() => newQuoteFor(openedClient)}
+            client={openedClient}
+            today={today}
+            sameDay={
+              openedClient.eventDate
+                ? clients.filter((x) => x.id !== openedClient.id && x.eventDate === openedClient.eventDate).map((x) => x.name)
+                : []
+            }
+            templates={{ quote: data.quoteTemplate, contract: data.contractTemplate }}
+            onUpdate={(patch) => updateClient(openedClient.id, patch)}
+            onSend={setMessage}
+            onEdit={() => editClient(openedClient)}
+            onBack={() => setOpenId(null)}
+            onDelete={() => {
+              deleteFile(openedClient.fileId);
+              setOpenId(null);
+              setData((prev) => ({ ...prev, clients: prev.clients.filter((x) => x.id !== openedClient.id) }));
+            }}
+            onOpenFile={() => openStoredFile(openedClient.fileId, openedClient.sourceFile)}
+            showToast={showToast}
+          />
+        ) : (
+          <div className={lead ? "pb-48" : "pb-28"}>
+            <header className="bg-[#2A1052] text-white">
+              <div className="max-w-5xl mx-auto px-4 pt-5 pb-5 flex items-center justify-between gap-3">
+                <div>
+                  <p className="text-sm text-[#DCD2EE]">
+                    BizManage • גרסה {APP_VERSION}
+                    {demo && " • הדמיה עם נתוני דוגמה"}
                   </p>
-                  <div className="flex gap-2">
-                    <button type="button" onClick={() => resumeDraft(d)} className={darkBtn}>
-                      המשיכי
-                    </button>
-                    <ConfirmButton
-                      label="מחק"
-                      confirmLabel="למחוק את הטיוטה?"
-                      onConfirm={() => {
-                        removeDraft(d.id);
-                        setDrafts(readDrafts());
-                      }}
-                    />
-                  </div>
+                  <h1 className="text-2xl sm:text-3xl font-bold leading-tight">{titles[activeTab]}</h1>
                 </div>
-              ))}
-            {activeTab === "today" && clients.length > 0 && !(externalBackup && daysBetween(externalBackup, today) < 7) && (
-              <div className="bg-white rounded-2xl p-4 flex items-center justify-between gap-3">
-                <p className="text-[15px]">
-                  {externalBackup ? `גיבוי אחרון מחוץ לטלפון: ${showDate(externalBackup)}` : "עוד אין גיבוי מחוץ לטלפון"}
-                </p>
-                <button type="button" onClick={downloadBackup} className={`${softBtn} shrink-0`}>
-                  הורד גיבוי
-                </button>
-              </div>
-            )}
-
-            {activeTab === "today" && (
-              <TodayScreen
-                clients={clients}
-                today={today}
-                onOpen={openClient}
-                onSend={setMessage}
-                onNew={() => setForm({ client: emptyClient(), isNew: true })}
-              />
-            )}
-
-            {activeTab === "clients" && (
-              <>
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="שם, טלפון, תאריך או סטטוס"
-                  aria-label="חיפוש לקוח"
-                  className={fieldClass}
-                />
-                <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1">
-                  {(
-                    [
-                      ["all", "הכל"],
-                      ["late", "באיחור"],
-                      ["offer", "הצעות פתוחות"],
-                      ["active", "בעבודה"],
-                      ["done", "הושלמו"],
-                      ["lost", "לא נסגרו"],
-                    ] as const
-                  ).map(([key, label]) => (
-                    <button
-                      key={key}
-                      type="button"
-                      aria-pressed={stageFilter === key}
-                      onClick={() => setStageFilter(key)}
-                      className={`${button} shrink-0 ${stageFilter === key ? "bg-[#2A1052] text-white" : "bg-white text-[#2A1052]"}`}
-                    >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  <select
-                    value={typeFilter}
-                    onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
-                    aria-label="סינון לפי סוג לקוח"
-                    className={fieldClass}
+                <div className="flex items-center gap-1 shrink-0">
+                  <HelpButton topic="all" light />
+                  <button
+                    type="button"
+                    onClick={() => setForm({ client: emptyClient(), isNew: true })}
+                    className={`${button} bg-white text-[#2A1052] shrink-0`}
                   >
-                    <option value="הכל">פרטיים ועסקיים</option>
-                    <option value="פרטי">פרטיים</option>
-                    <option value="עסקי">עסקיים</option>
-                  </select>
-                  {yearSelect}
+                    + לקוח חדש
+                  </button>
                 </div>
-                <div className="grid grid-cols-2 gap-1 bg-[#E3DBF0] rounded-xl p-1">
-                  {(
-                    [
-                      ["deals", "לפי הצעה"],
-                      ["customers", "לפי לקוח"],
-                    ] as const
-                  ).map(([mode, label]) => (
-                    <button
-                      key={mode}
-                      type="button"
-                      aria-pressed={listMode === mode}
-                      onClick={() => setListMode(mode)}
-                      className={`${button} ${listMode === mode ? "bg-white text-[#2A1052]" : "text-[#4B3E63]"}`}
+              </div>
+            </header>
+
+            <main className="max-w-5xl mx-auto px-4 py-5 space-y-4">
+              {saveFailed && (
+                <div role="alert" className="bg-[#FBEAEB] text-[#8E1720] font-semibold p-4 rounded-2xl">
+                  הנתונים לא נשמרים במכשיר הזה. כדאי להוריד גיבוי בלשונית הדוחות לפני שסוגרים.
+                </div>
+              )}
+
+              {(activeTab === "today" || activeTab === "clients") &&
+                openDrafts.map((d) => (
+                  <div key={d.id} className="bg-[#FFF3C4] rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+                    <p>
+                      {d.isNew ? "הצעה שלא נשמרה" : "עריכה שלא נשמרה"}: <strong>{d.name || "בלי שם"}</strong>
+                    </p>
+                    <div className="flex gap-2">
+                      <button type="button" onClick={() => resumeDraft(d)} className={darkBtn}>
+                        המשיכי
+                      </button>
+                      <ConfirmButton
+                        label="מחק"
+                        confirmLabel="למחוק את הטיוטה?"
+                        onConfirm={() => {
+                          removeDraft(d.id);
+                          setDrafts(readDrafts());
+                        }}
+                      />
+                    </div>
+                  </div>
+                ))}
+              {activeTab === "today" && clients.length > 0 && !(externalBackup && daysBetween(externalBackup, today) < 7) && (
+                <div className="bg-white rounded-2xl p-4 flex items-center justify-between gap-3">
+                  <p className="text-[15px]">
+                    {externalBackup ? `גיבוי אחרון מחוץ לטלפון: ${showDate(externalBackup)}` : "עוד אין גיבוי מחוץ לטלפון"}
+                  </p>
+                  <button type="button" onClick={downloadBackup} className={`${softBtn} shrink-0`}>
+                    הורד גיבוי
+                  </button>
+                </div>
+              )}
+
+              {activeTab === "today" && !tipsSeen.includes("help") && (
+                <div className="relative">
+                  <span aria-hidden className="absolute -top-1.5 left-[136px] w-4 h-4 rotate-45 bg-[#FF3D7F]" />
+                  <TipBubble
+                    title="תנסי אותי!"
+                    text="העיגול עם סימן הקריאה מסביר מה עושים בכל מקום"
+                    onGo={() => openHelp("all")}
+                    onClose={() => markTip("help")}
+                  />
+                </div>
+              )}
+              {activeTab === "today" && (
+                <TodayScreen
+                  clients={clients}
+                  today={today}
+                  onOpen={openClient}
+                  onSend={setMessage}
+                  onNew={() => setForm({ client: emptyClient(), isNew: true })}
+                />
+              )}
+
+              {activeTab === "clients" && (
+                <>
+                  <input
+                    type="search"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="שם, טלפון, תאריך או סטטוס"
+                    aria-label="חיפוש לקוח"
+                    className={fieldClass}
+                  />
+                  <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1">
+                    {(
+                      [
+                        ["all", "הכל"],
+                        ["late", "באיחור"],
+                        ["offer", "הצעות פתוחות"],
+                        ["active", "בעבודה"],
+                        ["done", "הושלמו"],
+                        ["lost", "לא נסגרו"],
+                      ] as const
+                    ).map(([key, label]) => (
+                      <button
+                        key={key}
+                        type="button"
+                        aria-pressed={stageFilter === key}
+                        onClick={() => setStageFilter(key)}
+                        className={`${button} shrink-0 ${stageFilter === key ? "bg-[#2A1052] text-white" : "bg-white text-[#2A1052]"}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <select
+                      value={typeFilter}
+                      onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
+                      aria-label="סינון לפי סוג לקוח"
+                      className={fieldClass}
                     >
-                      {label}
-                    </button>
-                  ))}
-                </div>
-                <NewThing tip="import" seen={tipsSeen} onSeen={markTip}>
-                  <div className="flex items-center justify-between">
-                    <p className="text-sm text-[#62557A]">
-                      {listMode === "customers"
-                        ? `${customers.length} לקוחות, ${filteredClients.length} הצעות`
-                        : `${filteredClients.length} מתוך ${clients.length} הצעות`}
+                      <option value="הכל">פרטיים ועסקיים</option>
+                      <option value="פרטי">פרטיים</option>
+                      <option value="עסקי">עסקיים</option>
+                    </select>
+                    {yearSelect}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 bg-[#E3DBF0] rounded-xl p-1">
+                    {(
+                      [
+                        ["deals", "לפי הצעה"],
+                        ["customers", "לפי לקוח"],
+                      ] as const
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        aria-pressed={listMode === mode}
+                        onClick={() => setListMode(mode)}
+                        className={`${button} ${listMode === mode ? "bg-white text-[#2A1052]" : "text-[#4B3E63]"}`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <NewThing tip="import" seen={tipsSeen} onSeen={markTip}>
+                    <div className="flex items-center justify-between">
+                      <p className="text-sm text-[#62557A]">
+                        {listMode === "customers"
+                          ? `${customers.length} לקוחות, ${filteredClients.length} הצעות`
+                          : `${filteredClients.length} מתוך ${clients.length} הצעות`}
+                      </p>
+                      <div className="flex items-center">
+                        <button
+                          type="button"
+                          onClick={() => importRef.current?.click()}
+                          className={`${button} text-[#2A1052] hover:bg-[#ECE7F5]`}
+                        >
+                          ייבוא הצעות ישנות
+                        </button>
+                        <HelpButton topic="import" />
+                      </div>
+                      <input
+                        ref={importRef}
+                        type="file"
+                        multiple
+                        accept=".pdf,.doc,.docx,image/*"
+                        aria-label="ייבוא הצעות ישנות"
+                        onChange={pickOldQuotes}
+                        className="hidden"
+                      />
+                    </div>
+                  </NewThing>
+                  {filteredClients.length === 0 ? (
+                    <div className={`${cardClass} text-center text-[#62557A]`}>
+                      {clients.length === 0 ? "אין עדיין לקוחות. מתחילים בכפתור ״+ לקוח חדש״." : "אין לקוחות שמתאימים לסינון."}
+                    </div>
+                  ) : listMode === "customers" ? (
+                    <CustomerList customers={customers} onOpen={openClient} />
+                  ) : (
+                    <ClientList
+                      filterKey={filterKey}
+                      pageMemory={listPage}
+                      clients={filteredClients}
+                      today={today}
+                      onOpen={openClient}
+                    />
+                  )}
+                </>
+              )}
+
+              {activeTab === "expenses" && (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
+                  <section className={cardClass}>
+                    <TitleWithHelp topic="expenses">הוצאה חדשה</TitleWithHelp>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button type="button" onClick={() => cameraRef.current?.click()} className={darkBtn}>
+                        צלם חשבונית
+                      </button>
+                      <button type="button" onClick={() => expenseFileRef.current?.click()} className={softBtn}>
+                        בחר קובץ
+                      </button>
+                      <input
+                        ref={cameraRef}
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        onChange={pickExpenseFile}
+                        className="hidden"
+                      />
+                      <input
+                        ref={expenseFileRef}
+                        type="file"
+                        accept="image/*,.pdf"
+                        onChange={pickExpenseFile}
+                        className="hidden"
+                      />
+                    </div>
+                    {pendingFile && (
+                      <div className="bg-[#DDF1E6] text-[#0B5A3A] pr-3 rounded-lg text-sm flex items-center justify-between gap-2">
+                        <span className="break-all">מצורף: {pendingFile.name}</span>
+                        <button type="button" onClick={() => setPendingFile(null)} className={button}>
+                          הסר
+                        </button>
+                      </div>
+                    )}
+                    <form onSubmit={addExpense} className="grid grid-cols-2 gap-2.5">
+                      <div className="col-span-2">
+                        <Field label="ספק">
+                          <input
+                            value={expenseVendor}
+                            onChange={(e) => setExpenseVendor(e.target.value)}
+                            className={fieldClass}
+                          />
+                        </Field>
+                      </div>
+                      <Field label="סכום (₪)">
+                        <input
+                          type="number"
+                          inputMode="decimal"
+                          min={0}
+                          step="any"
+                          value={expenseAmount}
+                          onChange={(e) => setExpenseAmount(e.target.value)}
+                          className={fieldClass}
+                        />
+                      </Field>
+                      <Field label="תאריך החשבונית">
+                        <input
+                          type="date"
+                          value={expenseDate}
+                          onChange={(e) => setExpenseDate(e.target.value)}
+                          className={fieldClass}
+                        />
+                      </Field>
+                      <label className="col-span-2 flex items-center gap-2 min-h-[44px] text-[15px]">
+                        <input
+                          type="checkbox"
+                          checked={expenseVat}
+                          onChange={(e) => setExpenseVat(e.target.checked)}
+                          className="w-5 h-5 accent-[#2A1052]"
+                        />
+                        הסכום כולל מע״מ
+                      </label>
+                      <button type="submit" className={`${darkBtn} col-span-2`}>
+                        הוסף הוצאה
+                      </button>
+                    </form>
+                  </section>
+
+                  <section className={cardClass}>
+                    <TitleWithHelp topic="expenses">שליחה לפייפרלס</TitleWithHelp>
+                    <p className="text-[15px] text-[#62557A]">
+                      השיתוף פותח את תפריט הטלפון עם קבצי החשבוניות. בוחרים מייל או פייפרלס, שולחים, וחוזרים לסמן שנשלח.
                     </p>
                     <button
                       type="button"
-                      onClick={() => importRef.current?.click()}
-                      className={`${button} text-[#2A1052] hover:bg-[#ECE7F5]`}
+                      disabled={pendingExpenses.length === 0}
+                      onClick={() => shareExpenses(pendingExpenses)}
+                      className={`${darkBtn} w-full`}
                     >
-                      ייבוא הצעות ישנות
+                      שתף את הממתינות ({pendingExpenses.length})
                     </button>
-                    <input
-                      ref={importRef}
-                      type="file"
-                      multiple
-                      accept=".pdf,.doc,.docx,image/*"
-                      aria-label="ייבוא הצעות ישנות"
-                      onChange={pickOldQuotes}
-                      className="hidden"
-                    />
-                  </div>
-                </NewThing>
-                {filteredClients.length === 0 ? (
-                  <div className={`${cardClass} text-center text-[#62557A]`}>
-                    {clients.length === 0 ? "אין עדיין לקוחות. מתחילים בכפתור ״+ לקוח חדש״." : "אין לקוחות שמתאימים לסינון."}
-                  </div>
-                ) : listMode === "customers" ? (
-                  <CustomerList customers={customers} onOpen={openClient} />
-                ) : (
-                  <ClientList
-                    filterKey={filterKey}
-                    pageMemory={listPage}
-                    clients={filteredClients}
-                    today={today}
-                    onOpen={openClient}
-                  />
-                )}
-              </>
-            )}
-
-            {activeTab === "expenses" && (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
-                <section className={cardClass}>
-                  <h2 className={titleClass}>הוצאה חדשה</h2>
-                  <div className="grid grid-cols-2 gap-2">
-                    <button type="button" onClick={() => cameraRef.current?.click()} className={darkBtn}>
-                      צלם חשבונית
-                    </button>
-                    <button type="button" onClick={() => expenseFileRef.current?.click()} className={softBtn}>
-                      בחר קובץ
-                    </button>
-                    <input
-                      ref={cameraRef}
-                      type="file"
-                      accept="image/*"
-                      capture="environment"
-                      onChange={pickExpenseFile}
-                      className="hidden"
-                    />
-                    <input ref={expenseFileRef} type="file" accept="image/*,.pdf" onChange={pickExpenseFile} className="hidden" />
-                  </div>
-                  {pendingFile && (
-                    <div className="bg-[#DDF1E6] text-[#0B5A3A] pr-3 rounded-lg text-sm flex items-center justify-between gap-2">
-                      <span className="break-all">מצורף: {pendingFile.name}</span>
-                      <button type="button" onClick={() => setPendingFile(null)} className={button}>
-                        הסר
-                      </button>
-                    </div>
-                  )}
-                  <form onSubmit={addExpense} className="grid grid-cols-2 gap-2.5">
-                    <div className="col-span-2">
-                      <Field label="ספק">
-                        <input value={expenseVendor} onChange={(e) => setExpenseVendor(e.target.value)} className={fieldClass} />
-                      </Field>
-                    </div>
-                    <Field label="סכום (₪)">
+                    <Field label="מייל לקליטת חשבוניות">
                       <input
-                        type="number"
-                        inputMode="decimal"
-                        min={0}
-                        step="any"
-                        value={expenseAmount}
-                        onChange={(e) => setExpenseAmount(e.target.value)}
+                        type="email"
+                        dir="ltr"
+                        value={data.paperlessEmail}
+                        onChange={(e) => update({ paperlessEmail: e.target.value })}
                         className={fieldClass}
                       />
                     </Field>
-                    <Field label="תאריך החשבונית">
+                    <Field label="כתובת האתר">
                       <input
-                        type="date"
-                        value={expenseDate}
-                        onChange={(e) => setExpenseDate(e.target.value)}
+                        type="url"
+                        dir="ltr"
+                        value={data.paperlessUrl}
+                        onChange={(e) => update({ paperlessUrl: e.target.value })}
                         className={fieldClass}
                       />
                     </Field>
-                    <label className="col-span-2 flex items-center gap-2 min-h-[44px] text-[15px]">
-                      <input
-                        type="checkbox"
-                        checked={expenseVat}
-                        onChange={(e) => setExpenseVat(e.target.checked)}
-                        className="w-5 h-5 accent-[#2A1052]"
-                      />
-                      הסכום כולל מע״מ
-                    </label>
-                    <button type="submit" className={`${darkBtn} col-span-2`}>
-                      הוסף הוצאה
-                    </button>
-                  </form>
-                </section>
+                    <div className="flex gap-2 flex-wrap">
+                      {data.paperlessEmail && (
+                        <button type="button" onClick={() => copyText(data.paperlessEmail)} className={softBtn}>
+                          העתק מייל
+                        </button>
+                      )}
+                      {/^https?:\/\//i.test(data.paperlessUrl) && (
+                        <a href={data.paperlessUrl} target="_blank" rel="noopener noreferrer" className={softBtn}>
+                          פתח אתר
+                        </a>
+                      )}
+                    </div>
+                  </section>
 
-                <section className={cardClass}>
-                  <h2 className={titleClass}>שליחה לפייפרלס</h2>
-                  <p className="text-[15px] text-[#62557A]">
-                    השיתוף פותח את תפריט הטלפון עם קבצי החשבוניות. בוחרים מייל או פייפרלס, שולחים, וחוזרים לסמן שנשלח.
-                  </p>
-                  <button
-                    type="button"
-                    disabled={pendingExpenses.length === 0}
-                    onClick={() => shareExpenses(pendingExpenses)}
-                    className={`${darkBtn} w-full`}
-                  >
-                    שתף את הממתינות ({pendingExpenses.length})
-                  </button>
-                  <Field label="מייל לקליטת חשבוניות">
-                    <input
-                      type="email"
-                      dir="ltr"
-                      value={data.paperlessEmail}
-                      onChange={(e) => update({ paperlessEmail: e.target.value })}
-                      className={fieldClass}
-                    />
-                  </Field>
-                  <Field label="כתובת האתר">
-                    <input
-                      type="url"
-                      dir="ltr"
-                      value={data.paperlessUrl}
-                      onChange={(e) => update({ paperlessUrl: e.target.value })}
-                      className={fieldClass}
-                    />
-                  </Field>
-                  <div className="flex gap-2 flex-wrap">
-                    {data.paperlessEmail && (
-                      <button type="button" onClick={() => copyText(data.paperlessEmail)} className={softBtn}>
-                        העתק מייל
-                      </button>
-                    )}
-                    {/^https?:\/\//i.test(data.paperlessUrl) && (
-                      <a href={data.paperlessUrl} target="_blank" rel="noopener noreferrer" className={softBtn}>
-                        פתח אתר
-                      </a>
-                    )}
-                  </div>
-                </section>
-
-                <section className={`${cardClass} md:col-span-2`}>
-                  <h2 className={titleClass}>כל ההוצאות</h2>
-                  {expenses.length === 0 && <p className="text-[#62557A]">עוד לא נרשמו הוצאות.</p>}
-                  <ul className="divide-y divide-[#E9E4F1]">
-                    {expenses.slice(0, expenseLimit).map((exp) => (
-                      <li key={exp.id} className="py-3 space-y-2">
-                        <div className="flex justify-between gap-3">
-                          <div>
-                            <p className="font-semibold">{exp.vendor}</p>
-                            <p className="text-sm text-[#62557A]">
-                              {showDate(exp.date)} • {exp.vatIncluded ? "כולל מע״מ" : "ללא מע״מ"} •{" "}
-                              {exp.fileId ? "קובץ מצורף" : "ללא קובץ"}
-                            </p>
+                  <section className={`${cardClass} md:col-span-2`}>
+                    <h2 className={titleClass}>כל ההוצאות</h2>
+                    {expenses.length === 0 && <p className="text-[#62557A]">עוד לא נרשמו הוצאות.</p>}
+                    <ul className="divide-y divide-[#E9E4F1]">
+                      {expenses.slice(0, expenseLimit).map((exp) => (
+                        <li key={exp.id} className="py-3 space-y-2">
+                          <div className="flex justify-between gap-3">
+                            <div>
+                              <p className="font-semibold">{exp.vendor}</p>
+                              <p className="text-sm text-[#62557A]">
+                                {showDate(exp.date)} • {exp.vatIncluded ? "כולל מע״מ" : "ללא מע״מ"} •{" "}
+                                {exp.fileId ? "קובץ מצורף" : "ללא קובץ"}
+                              </p>
+                            </div>
+                            <strong className="text-lg tabular-nums">{money(exp.amount)}</strong>
                           </div>
-                          <strong className="text-lg tabular-nums">{money(exp.amount)}</strong>
-                        </div>
-                        <div className="flex gap-2 flex-wrap">
-                          <button
-                            type="button"
-                            onClick={() => updateExpense(exp.id, { sentToPaperless: !exp.sentToPaperless })}
-                            className={toggleBtn(exp.sentToPaperless)}
-                          >
-                            {exp.sentToPaperless ? "✓ נשלח לפייפרלס" : "סמן שנשלח"}
-                          </button>
-                          {exp.fileId && (
-                            <>
-                              <button type="button" onClick={() => shareExpenses([exp])} className={softBtn}>
-                                שתף
-                              </button>
-                              <button type="button" onClick={() => openStoredFile(exp.fileId, exp.fileName)} className={softBtn}>
-                                הורד
-                              </button>
-                            </>
-                          )}
-                          <ConfirmButton
-                            label="מחק"
-                            confirmLabel="למחוק את ההוצאה?"
-                            onConfirm={() => {
-                              deleteFile(exp.fileId);
-                              setData((prev) => ({ ...prev, expenses: prev.expenses.filter((x) => x.id !== exp.id) }));
-                            }}
-                          />
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                  {expenses.length > expenseLimit && (
-                    <button
-                      type="button"
-                      onClick={() => setExpenseLimit((n) => n + ROWS_PER_PAGE)}
-                      className={`${softBtn} w-full`}
-                    >
-                      הצג עוד
-                    </button>
-                  )}
-                </section>
-              </div>
-            )}
-
-            {activeTab === "reports" && (
-              <>
-                <div className="max-w-[200px]">{yearSelect}</div>
-                <section className="bg-[#FFD84A] rounded-2xl p-5">
-                  <p className="text-[15px] font-medium">נשאר אחרי הוצאות, לפני מע״מ</p>
-                  <p className="text-5xl font-extrabold leading-tight tabular-nums">
-                    <bdi>{money(report.income - report.expenses)}</bdi>
-                  </p>
-                  <p className="text-[15px]">מתוך עסקאות סגורות והוצאות שנרשמו כאן. לפני מס הכנסה וביטוח לאומי.</p>
-                </section>
-                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
-                  <section className={cardClass}>
-                    <h2 className={titleClass}>כסף</h2>
-                    <Row label="הכנסות מעסקאות סגורות, לפני מע״מ" value={money(report.income)} />
-                    <Row label="הוצאות, לפני מע״מ" value={money(report.expenses)} />
-                    <div className="border-t border-[#E9E4F1] pt-3 space-y-2">
-                      <Row label="התקבל מלקוחות, כולל מע״מ" value={money(report.collected)} />
-                      <Row strong label="עוד לגבות, כולל מע״מ" value={money(report.open)} />
-                    </div>
-                    <Row label="הצעות שנסגרו" value={`${report.closedCount} מתוך ${report.closedCount + report.offers}`} />
-                    <Row label="הצעות שסומנו כלא נסגרו" value={String(report.lost)} />
-                  </section>
-                  <section className={cardClass}>
-                    <h2 className={titleClass}>
-                      הכנסות לפי חודש האירוע, {yearFilter === "הכל" ? today.slice(0, 4) : yearFilter}
-                    </h2>
-                    <MonthlyIncome
-                      clients={clients}
-                      year={yearFilter === "הכל" ? today.slice(0, 4) : yearFilter}
-                      key={yearFilter}
-                    />
-                  </section>
-                </div>
-                <NewThing tip="backup" seen={tipsSeen} onSeen={markTip}>
-                  <DailyBackups
-                    current={data}
-                    onRestore={(restored) => {
-                      setData(restored);
-                      showToast("הנתונים חזרו ליום שנבחר");
-                    }}
-                  />
-                </NewThing>
-                <section className={cardClass}>
-                  <h2 className={titleClass}>גיבוי וייצוא</h2>
-                  <p className="text-[15px] text-[#62557A]">
-                    הנתונים נשמרים רק בדפדפן הזה. ניקוי הדפדפן או החלפת טלפון מוחקים אותם, לכן כדאי להוריד גיבוי כל שבוע.
-                  </p>
-                  <div className="flex gap-2 flex-wrap">
-                    <button type="button" onClick={downloadBackup} className={darkBtn}>
-                      הורד גיבוי
-                    </button>
-                    <button type="button" onClick={() => restoreRef.current?.click()} className={softBtn}>
-                      שחזר מגיבוי
-                    </button>
-                    <button type="button" onClick={exportCsv} className={softBtn}>
-                      ייצוא לאקסל
-                    </button>
-                    <input
-                      ref={restoreRef}
-                      type="file"
-                      accept=".json,application/json"
-                      onChange={pickBackup}
-                      className="hidden"
-                    />
-                  </div>
-                  {restoreCandidate && (
-                    <div className="bg-[#FFF3C4] rounded-xl p-4 space-y-3">
-                      <p>
-                        בגיבוי: {restoreCandidate.data.clients.length} לקוחות, {restoreCandidate.data.expenses.length} הוצאות.
-                        השחזור מחליף את כל מה שקיים עכשיו ({clients.length} לקוחות, {expenses.length} הוצאות).
-                      </p>
-                      <div className="flex gap-2">
-                        <button type="button" onClick={restoreBackup} className={darkBtn}>
-                          החלף ושחזר
-                        </button>
-                        <button type="button" onClick={() => setRestoreCandidate(null)} className={softBtn}>
-                          ביטול
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                </section>
-              </>
-            )}
-
-            {activeTab === "templates" && (
-              <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
-                <NewThing tip="logo" seen={tipsSeen} onSeen={markTip}>
-                  <BusinessSettings
-                    businesses={data.businesses}
-                    onChange={(businesses) => update({ businesses })}
-                    onLogo={setLogo}
-                  />
-                </NewThing>
-                {data.packages.map((pkg) => (
-                  <section key={pkg.id} className={cardClass}>
-                    <h2 className={titleClass}>{pkg.title}</h2>
-                    <textarea
-                      rows={8}
-                      aria-label={pkg.title}
-                      value={pkg.text}
-                      onChange={(e) =>
-                        update({ packages: data.packages.map((x) => (x.id === pkg.id ? { ...x, text: e.target.value } : x)) })
-                      }
-                      className={`${fieldClass} leading-relaxed`}
-                    />
-                    <div className="flex gap-2">
+                          <div className="flex gap-2 flex-wrap">
+                            <button
+                              type="button"
+                              onClick={() => updateExpense(exp.id, { sentToPaperless: !exp.sentToPaperless })}
+                              className={toggleBtn(exp.sentToPaperless)}
+                            >
+                              {exp.sentToPaperless ? "✓ נשלח לפייפרלס" : "סמן שנשלח"}
+                            </button>
+                            {exp.fileId && (
+                              <>
+                                <button type="button" onClick={() => shareExpenses([exp])} className={softBtn}>
+                                  שתף
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openStoredFile(exp.fileId, exp.fileName)}
+                                  className={softBtn}
+                                >
+                                  הורד
+                                </button>
+                              </>
+                            )}
+                            <ConfirmButton
+                              label="מחק"
+                              confirmLabel="למחוק את ההוצאה?"
+                              onConfirm={() => {
+                                deleteFile(exp.fileId);
+                                setData((prev) => ({ ...prev, expenses: prev.expenses.filter((x) => x.id !== exp.id) }));
+                              }}
+                            />
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                    {expenses.length > expenseLimit && (
                       <button
                         type="button"
-                        onClick={() => setMessage({ title: pkg.title, phone: "", text: pkg.text })}
-                        className={`${darkBtn} flex-1`}
+                        onClick={() => setExpenseLimit((n) => n + ROWS_PER_PAGE)}
+                        className={`${softBtn} w-full`}
                       >
-                        שלח
+                        הצג עוד
                       </button>
-                      <button type="button" onClick={() => copyText(pkg.text)} className={softBtn}>
-                        העתק
+                    )}
+                  </section>
+                </div>
+              )}
+
+              {activeTab === "reports" && (
+                <>
+                  <div className="max-w-[200px]">{yearSelect}</div>
+                  <section className="bg-[#FFD84A] rounded-2xl p-5">
+                    <p className="text-[15px] font-medium">נשאר אחרי הוצאות, לפני מע״מ</p>
+                    <p className="text-5xl font-extrabold leading-tight tabular-nums">
+                      <bdi>{money(report.income - report.expenses)}</bdi>
+                    </p>
+                    <p className="text-[15px]">מתוך עסקאות סגורות והוצאות שנרשמו כאן. לפני מס הכנסה וביטוח לאומי.</p>
+                  </section>
+                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
+                    <section className={cardClass}>
+                      <h2 className={titleClass}>כסף</h2>
+                      <Row label="הכנסות מעסקאות סגורות, לפני מע״מ" value={money(report.income)} />
+                      <Row label="הוצאות, לפני מע״מ" value={money(report.expenses)} />
+                      <div className="border-t border-[#E9E4F1] pt-3 space-y-2">
+                        <Row label="התקבל מלקוחות, כולל מע״מ" value={money(report.collected)} />
+                        <Row strong label="עוד לגבות, כולל מע״מ" value={money(report.open)} />
+                      </div>
+                      <Row label="הצעות שנסגרו" value={`${report.closedCount} מתוך ${report.closedCount + report.offers}`} />
+                      <Row label="הצעות שסומנו כלא נסגרו" value={String(report.lost)} />
+                    </section>
+                    <section className={cardClass}>
+                      <h2 className={titleClass}>
+                        הכנסות לפי חודש האירוע, {yearFilter === "הכל" ? today.slice(0, 4) : yearFilter}
+                      </h2>
+                      <MonthlyIncome
+                        clients={clients}
+                        year={yearFilter === "הכל" ? today.slice(0, 4) : yearFilter}
+                        key={yearFilter}
+                      />
+                    </section>
+                  </div>
+                  <NewThing tip="backup" seen={tipsSeen} onSeen={markTip}>
+                    <DailyBackups
+                      current={data}
+                      onRestore={(restored) => {
+                        setData(restored);
+                        showToast("הנתונים חזרו ליום שנבחר");
+                      }}
+                    />
+                  </NewThing>
+                  <section className={cardClass}>
+                    <TitleWithHelp topic="backup">גיבוי וייצוא</TitleWithHelp>
+                    <p className="text-[15px] text-[#62557A]">
+                      הנתונים נשמרים רק בדפדפן הזה. ניקוי הדפדפן או החלפת טלפון מוחקים אותם, לכן כדאי להוריד גיבוי כל שבוע.
+                    </p>
+                    <div className="flex gap-2 flex-wrap">
+                      <button type="button" onClick={downloadBackup} className={darkBtn}>
+                        הורד גיבוי
                       </button>
+                      <button type="button" onClick={() => restoreRef.current?.click()} className={softBtn}>
+                        שחזר מגיבוי
+                      </button>
+                      <button type="button" onClick={exportCsv} className={softBtn}>
+                        ייצוא לאקסל
+                      </button>
+                      <input
+                        ref={restoreRef}
+                        type="file"
+                        accept=".json,application/json"
+                        onChange={pickBackup}
+                        className="hidden"
+                      />
+                    </div>
+                    {restoreCandidate && (
+                      <div className="bg-[#FFF3C4] rounded-xl p-4 space-y-3">
+                        <p>
+                          בגיבוי: {restoreCandidate.data.clients.length} לקוחות, {restoreCandidate.data.expenses.length} הוצאות.
+                          השחזור מחליף את כל מה שקיים עכשיו ({clients.length} לקוחות, {expenses.length} הוצאות).
+                        </p>
+                        <div className="flex gap-2">
+                          <button type="button" onClick={restoreBackup} className={darkBtn}>
+                            החלף ושחזר
+                          </button>
+                          <button type="button" onClick={() => setRestoreCandidate(null)} className={softBtn}>
+                            ביטול
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </section>
+                </>
+              )}
+
+              {activeTab === "templates" && (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
+                  <NewThing tip="logo" seen={tipsSeen} onSeen={markTip}>
+                    <BusinessSettings
+                      businesses={data.businesses}
+                      onChange={(businesses) => update({ businesses })}
+                      onLogo={setLogo}
+                    />
+                  </NewThing>
+                  {data.packages.map((pkg) => (
+                    <section key={pkg.id} className={cardClass}>
+                      <h2 className={titleClass}>{pkg.title}</h2>
+                      <textarea
+                        rows={8}
+                        aria-label={pkg.title}
+                        value={pkg.text}
+                        onChange={(e) =>
+                          update({ packages: data.packages.map((x) => (x.id === pkg.id ? { ...x, text: e.target.value } : x)) })
+                        }
+                        className={`${fieldClass} leading-relaxed`}
+                      />
+                      <div className="flex gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setMessage({ title: pkg.title, phone: "", text: pkg.text })}
+                          className={`${darkBtn} flex-1`}
+                        >
+                          שלח
+                        </button>
+                        <button type="button" onClick={() => copyText(pkg.text)} className={softBtn}>
+                          העתק
+                        </button>
+                      </div>
+                    </section>
+                  ))}
+                  <section className={`${cardClass} md:col-span-2`}>
+                    <h2 className={titleClass}>הצעת מחיר וחוזה</h2>
+                    <p className="text-[15px] text-[#62557A]">
+                      השינויים נשמרים לבד. השדות האלה מתמלאים לפי הלקוח: <strong>{TEMPLATE_FIELDS}</strong>
+                    </p>
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      <Field label="סיום הצעת המחיר (אחרי פירוט המחיר)">
+                        <textarea
+                          rows={7}
+                          value={data.quoteTemplate}
+                          onChange={(e) => update({ quoteTemplate: e.target.value })}
+                          className={fieldClass}
+                        />
+                      </Field>
+                      <Field label="חוזה עבודה">
+                        <textarea
+                          rows={7}
+                          value={data.contractTemplate}
+                          onChange={(e) => update({ contractTemplate: e.target.value })}
+                          className={fieldClass}
+                        />
+                      </Field>
                     </div>
                   </section>
-                ))}
-                <section className={`${cardClass} md:col-span-2`}>
-                  <h2 className={titleClass}>הצעת מחיר וחוזה</h2>
-                  <p className="text-[15px] text-[#62557A]">
-                    השינויים נשמרים לבד. השדות האלה מתמלאים לפי הלקוח: <strong>{TEMPLATE_FIELDS}</strong>
-                  </p>
-                  <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                    <Field label="סיום הצעת המחיר (אחרי פירוט המחיר)">
-                      <textarea
-                        rows={7}
-                        value={data.quoteTemplate}
-                        onChange={(e) => update({ quoteTemplate: e.target.value })}
-                        className={fieldClass}
-                      />
-                    </Field>
-                    <Field label="חוזה עבודה">
-                      <textarea
-                        rows={7}
-                        value={data.contractTemplate}
-                        onChange={(e) => update({ contractTemplate: e.target.value })}
-                        className={fieldClass}
-                      />
-                    </Field>
-                  </div>
-                </section>
-                <section className={`${cardClass} md:col-span-2`}>
-                  <h2 className={titleClass}>גרסה {APP_VERSION}</h2>
-                  <p className="text-[15px] text-[#62557A]">גרסה חדשה נכנסת לבד כשפותחים את האפליקציה עם אינטרנט.</p>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      writeLocal("bizmanage-tips-seen", []);
-                      setTipsSeen([]);
-                      setSeenVersion("");
-                    }}
-                    className={softBtn}
-                  >
-                    הראי לי שוב מה חדש
-                  </button>
-                </section>
-              </div>
-            )}
-          </main>
-
-          <nav aria-label="ניווט ראשי" className="fixed bottom-0 inset-x-0 bg-white border-t border-[#DDD5EA] px-2 py-1.5 z-30">
-            {lead && (
-              <div className="absolute bottom-full inset-x-0 pb-3 px-3 pointer-events-none">
-                <div className="relative max-w-xl mx-auto">
-                  <div className="pointer-events-auto">
-                    <TipBubble
-                      title="יש כאן חדש"
-                      text="לחצי ואראה לך"
-                      onGo={() => {
-                        goToTab(lead.tab);
-                        setTimeout(() => document.getElementById("new-thing")?.scrollIntoView({ block: "center" }), 50);
+                  <section className={`${cardClass} md:col-span-2`}>
+                    <h2 className={titleClass}>גרסה {APP_VERSION}</h2>
+                    <p className="text-[15px] text-[#62557A]">גרסה חדשה נכנסת לבד כשפותחים את האפליקציה עם אינטרנט.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        writeLocal("bizmanage-tips-seen", []);
+                        setTipsSeen([]);
+                        setSeenVersion("");
                       }}
-                      onClose={() => markTip(lead.key)}
+                      className={softBtn}
+                    >
+                      הראי לי שוב מה חדש
+                    </button>
+                  </section>
+                </div>
+              )}
+            </main>
+
+            <nav aria-label="ניווט ראשי" className="fixed bottom-0 inset-x-0 bg-white border-t border-[#DDD5EA] px-2 py-1.5 z-30">
+              {lead && (
+                <div className="absolute bottom-full inset-x-0 pb-3 px-3 pointer-events-none">
+                  <div className="relative max-w-xl mx-auto">
+                    <div className="pointer-events-auto">
+                      <TipBubble
+                        title="יש כאן חדש"
+                        text="לחצי ואראה לך"
+                        onGo={() => {
+                          goToTab(lead.tab);
+                          setTimeout(() => document.getElementById("new-thing")?.scrollIntoView({ block: "center" }), 50);
+                        }}
+                        onClose={() => markTip(lead.key)}
+                      />
+                    </div>
+                    <span
+                      aria-hidden
+                      className="absolute -bottom-1.5 w-4 h-4 rotate-45 bg-[#FF3D7F]"
+                      style={{ right: `calc(${(TAB_ORDER.indexOf(lead.tab) + 0.5) * 20}% - 8px)` }}
                     />
                   </div>
-                  <span
-                    aria-hidden
-                    className="absolute -bottom-1.5 w-4 h-4 rotate-45 bg-[#FF3D7F]"
-                    style={{ right: `calc(${(TAB_ORDER.indexOf(lead.tab) + 0.5) * 20}% - 8px)` }}
-                  />
                 </div>
+              )}
+              <div className="max-w-xl mx-auto grid grid-cols-5 gap-1">
+                {(
+                  [
+                    ["today", "היום"],
+                    ["clients", "לקוחות"],
+                    ["expenses", "הוצאות"],
+                    ["reports", "דוחות"],
+                    ["templates", "הגדרות"],
+                  ] as const
+                ).map(([tab, label]) => (
+                  <button
+                    key={tab}
+                    type="button"
+                    aria-current={activeTab === tab ? "page" : undefined}
+                    onClick={() => goToTab(tab)}
+                    className={`min-h-[52px] rounded-xl flex flex-col items-center justify-center text-[13px] font-semibold ${
+                      activeTab === tab ? "bg-[#2A1052] text-white" : "text-[#62557A]"
+                    }`}
+                  >
+                    <Icon name={tab} />
+                    {label}
+                  </button>
+                ))}
               </div>
-            )}
-            <div className="max-w-xl mx-auto grid grid-cols-5 gap-1">
-              {(
-                [
-                  ["today", "היום"],
-                  ["clients", "לקוחות"],
-                  ["expenses", "הוצאות"],
-                  ["reports", "דוחות"],
-                  ["templates", "הגדרות"],
-                ] as const
-              ).map(([tab, label]) => (
-                <button
-                  key={tab}
-                  type="button"
-                  aria-current={activeTab === tab ? "page" : undefined}
-                  onClick={() => goToTab(tab)}
-                  className={`min-h-[52px] rounded-xl flex flex-col items-center justify-center text-[13px] font-semibold ${
-                    activeTab === tab ? "bg-[#2A1052] text-white" : "text-[#62557A]"
-                  }`}
-                >
-                  <Icon name={tab} />
-                  {label}
-                </button>
-              ))}
-            </div>
-          </nav>
-        </div>
-      )}
-    </div>
+            </nav>
+          </div>
+        )}
+      </div>
+    </OpenHelp.Provider>
   );
 }

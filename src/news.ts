@@ -1,7 +1,14 @@
 // בכל שינוי: להעלות את APP_VERSION, להוסיף רשומה בראש CHANGELOG, ובועה ב-TIPS אם יש כפתור חדש
-export const APP_VERSION = "1.1";
+export const APP_VERSION = "1.2";
 
 export const CHANGELOG: { version: string; items: string[] }[] = [
+  {
+    version: "1.2",
+    items: [
+      "עיגול עם סימן קריאה ליד כל דבר חשוב: לחיצה מסבירה מה עושים, צעד אחר צעד",
+      "העיגול הצהוב למעלה פותח את כל ההסברים: ייבוא, גיבוי, שליחה בוואטסאפ ועוד",
+    ],
+  },
   {
     version: "1.1",
     items: [
@@ -16,6 +23,7 @@ export const CHANGELOG: { version: string; items: string[] }[] = [
 ];
 
 export const TIPS = [
+  { key: "help", tab: "today", text: "העיגול עם סימן הקריאה מסביר מה עושים בכל מקום" },
   { key: "logo", tab: "templates", text: "כאן מעלים את הלוגו שיופיע בכל הצעה וחוזה" },
   { key: "import", tab: "clients", text: "כאן מכניסים הצעות ישנות, PDF או Word, כמה ביחד" },
   { key: "backup", tab: "reports", text: "גיבוי של כל יום. מכאן חוזרים ליום קודם" },
