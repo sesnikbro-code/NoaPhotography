@@ -1093,10 +1093,12 @@ const readDocx = async (file: File) => {
   while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
   if (end < 0) throw new Error("not a zip");
   let at = view.getUint32(end + 16, true);
+  let body: string | null = null;
+  let header = "";
   for (let i = view.getUint16(end + 10, true); i > 0; i--) {
     const nameLength = view.getUint16(at + 28, true);
     const name = new TextDecoder().decode(new Uint8Array(buffer, at + 46, nameLength));
-    if (name === "word/document.xml") {
+    if (/^word\/(document|header\d*)\.xml$/.test(name)) {
       const local = view.getUint32(at + 42, true);
       const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
       const packed = new Blob([buffer.slice(start, start + view.getUint32(at + 20, true))]);
@@ -1107,6 +1109,7 @@ const readDocx = async (file: File) => {
       const doc = new DOMParser().parseFromString(xml, "application/xml");
       const textOf = (node: Element): string =>
         Array.from(node.getElementsByTagName("*"))
+          .filter((el) => !el.closest("Fallback"))
           .map((el) => (el.localName === "t" ? el.textContent : el.localName === "tab" ? " " : el.localName === "br" ? "\n" : ""))
           .join("");
       const lines: string[] = [];
@@ -1124,11 +1127,14 @@ const readDocx = async (file: File) => {
         }
       };
       walk(doc.documentElement);
-      return lines.join("\n");
+      // הכותרת העליונה נכנסת ראשונה, כי שם נמצא בדרך כלל תאריך המסמך
+      if (name === "word/document.xml") body = lines.join("\n");
+      else header += `${lines.join("\n")}\n`;
     }
     at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
   }
-  throw new Error("no document");
+  if (body === null) throw new Error("no document");
+  return header + body;
 };
 
 // DOC ישן: הטקסט העברי שמור בו כרצף אחד בתוך הקובץ הבינארי
@@ -1141,6 +1147,7 @@ const readOldDoc = async (file: File) => {
   return runs
     .filter((r) => /[א-ת]{2}/.test(r))
     .join("\n")
+    .replace(/\u0007\u0007+/g, "\n") // סוף שורה בטבלה
     .replace(/\u0007/g, "  ")
     .replace(/\r/g, "\n");
 };
@@ -1196,7 +1203,7 @@ const findAmounts = (line: string) =>
 const HAS_CURRENCY = /₪|ש["״'׳]{1,2}ח|שקל|nis/i;
 const VAT_EXCLUDED = /(?:לא|אינו|אינם|לפני|ללא|\+|בתוספת|פלוס)\s*(?:כולל(?:ים)?\s*)?מע["״'׳]{0,2}מ/;
 const VAT_INCLUDED = /(?<!לא |אינו |אינם )כולל(?:ים)?\s*מע["״'׳]{0,2}מ/;
-const TOTAL_WORDS = /סה["״'׳]{0,2}כ|סך\s*ה?כו?ל|לתשלום|מחיר סופי|סכום סופי|מחיר כולל/;
+const TOTAL_WORDS = /סה["״'׳]{0,2}כ|סך\s*ה?כו?ל|לתשלום|מחיר סופי|סכום סופי|מחיר כולל|^סכום(?!\s+של)|(?:לאחר|אחרי) ה?הנחה/;
 
 const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const lines = text
@@ -1233,19 +1240,33 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     .replace(/\s+/g, " ")
     .trim();
   const nameFromFile = name.length < 2;
-  if (nameFromFile) name = fromFile;
+  if (nameFromFile) name = /[א-ת]{2}/.test(fromFile) ? fromFile : "";
 
-  let eventDate = "";
-  let offerDate = "";
-  lines.forEach((l, i) => {
+  // תאריך שעומד לבד הוא תאריך המסמך. כשיש כזה, "תאריך:" בגוף ההצעה הוא תאריך האירוע
+  const dated = lines.flatMap((l, i) => {
     const dates = findDates(l);
-    if (dates.length === 0) return;
+    if (dates.length === 0) return [];
+    const words = l.replace(new RegExp(HEBREW_MONTHS.join("|"), "g"), "");
+    const bare = !/[א-ת]{2}/.test(words) && !/[א-ת]{3}[^.]*:\s*$/.test(lines[i - 1] ?? "");
     // התווית יכולה להיות בשורה עצמה או לבד בשורה שמעליה
     const context = /[א-ת]{3}/.test(l) ? l : `${lines[i - 1] ?? ""} ${l}`;
-    const isEvent = /אירוע|חתונה|חופה|מצווה|הפקה|כנס|יום ה?צילום|מועד/.test(context);
+    return [{ dates, bare, context }];
+  });
+  const letterDate = dated.find((d) => d.bare)?.dates[0] ?? "";
+  let eventDate = "";
+  let offerDate = letterDate;
+  for (const { dates, bare, context } of dated) {
+    if (bare) continue;
+    const isEvent =
+      /אירוע|חתונה|חופה|מצווה|הפקה|כנס|יום ה?צילום|לצילום|מועד/.test(context) ||
+      (/^\s*בתאריך/.test(context) && !/נחתם|נערך/.test(context)) ||
+      (letterDate !== "" && /^\s*תאריך/.test(context));
     if (isEvent && !eventDate) eventDate = dates[dates.length - 1];
     if ((!isEvent || dates.length > 1) && !offerDate) offerDate = dates[0];
-  });
+  }
+  // בשם הקובץ רשום בדרך כלל תאריך האירוע
+  const fileDate = findDates(fileName)[0] ?? "";
+  if (!eventDate && fileDate !== offerDate) eventDate = fileDate;
 
   const phone = (all.match(PHONE_PATTERN) ?? []).map(normalizePhone).find((p) => !ownPhones.has(p)) ?? "";
 
@@ -1255,30 +1276,38 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     if (isTotal && amounts.length === 0) amounts = /[א-ת]{3}/.test(lines[i + 1] ?? "") ? [] : findAmounts(lines[i + 1] ?? "");
     if (amounts.length === 0) return [];
     const money = HAS_CURRENCY.test(l);
+    const afterDiscount = /(?:לאחר|אחרי) ה?הנחה/.test(l);
     if (!isTotal && !money && !/מחיר|עלות/.test(l)) return [];
     const rank =
-      (isTotal ? 4 : 0) + (VAT_INCLUDED.test(l) ? 2 : 0) + (money ? 1 : 0) - (/מקדמה|יתרה|הנחה|לפני הנחה/.test(l) ? 5 : 0);
+      (isTotal ? 4 : 0) +
+      (VAT_INCLUDED.test(l) ? 2 : 0) +
+      (money ? 1 : 0) +
+      (afterDiscount ? 4 : 0) -
+      (!afterDiscount && /מקדמה|יתרה|הנחה/.test(l) ? 5 : 0);
     return [{ amount: Math.max(...amounts), rank, line: l, index: i }];
   });
   const best = [...candidates].sort((a, b) => b.rank - a.rank || b.amount - a.amount)[0];
   const isBusiness = /בע["״'׳]{0,2}מ|חברת|עמות|עיריית|מועצה|מכללת|אוניברסיט|בית ספר/.test(name) || /הזמנת רכש/.test(all);
 
-  const pick = (pattern: RegExp) => {
-    const hit = candidates.find((c) => pattern.test(c.line) && !TOTAL_WORDS.test(c.line)) ?? null;
-    if (hit) return { price: hit.amount, count: Number(hit.line.match(/(\d{1,2})\s*צלמ/)?.[1] ?? 1) || 1 };
-    const row = lines.find((l) => pattern.test(l) && findAmounts(l).length > 0 && !TOTAL_WORDS.test(l));
-    return row ? { price: Math.max(...findAmounts(row)), count: Number(row.match(/(\d{1,2})\s*צלמ/)?.[1] ?? 1) || 1 } : null;
+  const photographers = (kind: string) => Number(all.match(new RegExp(`(\\d{1,2})\\s*צלמ[יםות]*\\s*${kind}`))?.[1] ?? 1) || 1;
+  const pick = (pattern: RegExp, kind: string, except?: RegExp) => {
+    const fits = (l: string) => pattern.test(l) && !except?.test(l) && !TOTAL_WORDS.test(l);
+    const price =
+      candidates.find((c) => fits(c.line))?.amount ??
+      Math.max(0, ...findAmounts(lines.find((l) => fits(l) && findAmounts(l).length > 0) ?? ""));
+    return price > 0 ? { price, count: kind ? photographers(kind) : 1 } : null;
   };
-  const stills = pick(/סטילס|stills/i);
-  const video = pick(/ויד[יא]+ו|video/i);
-  const editing = pick(/עריכה|עריכת/);
+  const stills = pick(/סטילס|stills/i, "סטילס");
+  const video = pick(/ויד[יא]+ו|video/i, "ויד");
+  const editing = pick(/עריכה|עריכת/, "", /ויד[יא]+ו|סטילס/);
+  const album = pick(/אלבו/, "");
   const discount = Number(
     all
       .match(/הנחה[^\n%]{0,20}?(\d{1,2})\s*%|(\d{1,2})\s*%\s*הנחה/)
       ?.slice(1)
       .find(Boolean) ?? 0,
   );
-  const deposit = lines.find((l) => /מקדמה/.test(l) && findAmounts(l).length > 0);
+  const deposit = lines.find((l) => /מקדמה|בעת חתימת.*על סך/.test(l) && findAmounts(l).length > 0);
 
   const vatRate = vatRateAt(offerDate || eventDate);
   const excluded = !!best && (VAT_EXCLUDED.test(best.line) || (!VAT_INCLUDED.test(all) && VAT_EXCLUDED.test(all)));
@@ -1291,21 +1320,33 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     offerDate,
     eventDate,
     fixedTotal,
-    depositAmount: deposit ? findAmounts(deposit)[0] : 0,
+    depositAmount: deposit ? Math.max(...findAmounts(deposit)) : 0,
     importedText: all.slice(0, 2500),
   };
   // פירוט המחיר נכנס רק אם הוא מסתדר עם הסכום הסופי. אחרת נשמר הסכום בלבד
-  const parts = (stills?.price ?? 0) + (video?.price ?? 0) + (editing?.price ?? 0);
+  const parts = (stills?.price ?? 0) + (video?.price ?? 0) + (editing?.price ?? 0) + (album?.price ?? 0);
   const expected = [1, 1 + vatRate].map((f) => Math.round(parts * (1 - discount / 100) * f));
   if (parts > 0 && expected.some((x) => Math.abs(x - fixedTotal) <= 2)) {
+    // ללקוח פרטי המחירים באפליקציה כוללים מע״מ
+    const factor = excluded && !isBusiness ? 1 + vatRate : 1;
+    const each = (x: { price: number; count: number } | null) => (x ? Math.round((x.price * factor * 100) / x.count) / 100 : 0);
     parsed.stillPhotographers = stills?.count ?? 0;
-    parsed.stillPrice = stills ? stills.price / stills.count : 0;
+    parsed.stillPrice = each(stills);
     parsed.videoPhotographers = video?.count ?? 0;
-    parsed.videoPrice = video ? video.price / video.count : 0;
-    parsed.editingPrice = editing?.price ?? 0;
+    parsed.videoPrice = each(video);
+    parsed.editingPrice = each(editing);
+    parsed.extrasPrice = each(album);
+    parsed.extrasNote = album ? "אלבום" : "";
     parsed.discountPercent = discount;
   }
-  return { parsed, nameFromFile };
+  const blankForm = /טופס (?:אירוע|פרטים)/.test(all) && fixedTotal === 0;
+  const vatUnknown = fixedTotal > 0 && !VAT_INCLUDED.test(all) && !VAT_EXCLUDED.test(all);
+  const warning = blankForm
+    ? "זה טופס ולא הצעת מחיר. כדאי ללחוץ ״אל תוסיף״"
+    : vatUnknown
+      ? "לא כתוב בקובץ אם המחיר כולל מע״מ"
+      : "";
+  return { parsed, nameFromFile, warning, blankForm };
 };
 
 interface ImportItem {
@@ -1348,7 +1389,7 @@ const readImportFiles = async (
   for (const [p, count] of seen) if (count >= 3 && count > read.length / 2) ownPhones.add(p);
 
   return read.map(({ file, text, images, note }) => {
-    const { parsed, nameFromFile } = parseQuote(text, file.name, ownPhones);
+    const { parsed, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones);
     const client: ClientRecord = {
       ...emptyClient(),
       stillPhotographers: 0,
@@ -1364,7 +1405,11 @@ const readImportFiles = async (
       file,
       images,
       text,
-      note: note || describeGaps(client) || (nameFromFile ? "השם נלקח משם הקובץ" : ""),
+      note:
+        note ||
+        (blankForm
+          ? warning
+          : [describeGaps(client) || (nameFromFile && "השם נלקח משם הקובץ"), warning].filter(Boolean).join(". ")),
       duplicate,
     };
   });

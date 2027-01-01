@@ -1,7 +1,14 @@
 // בכל שינוי: להעלות את APP_VERSION, להוסיף רשומה בראש CHANGELOG, ובועה ב-TIPS אם יש כפתור חדש
-export const APP_VERSION = "1.2";
+export const APP_VERSION = "1.3";
 
 export const CHANGELOG: { version: string; items: string[] }[] = [
+  {
+    version: "1.3",
+    items: [
+      "ייבוא הצעות ישנות מותאם להצעות ולחוזים של העסק: סכום אחרי הנחה, תאריך האירוע ומחיר האלבום",
+      "אזהרה כשלא כתוב בקובץ אם המחיר כולל מע״מ",
+    ],
+  },
   {
     version: "1.2",
     items: [
