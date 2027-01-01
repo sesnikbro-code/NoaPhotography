@@ -1,0 +1,10 @@
+node_modules
+dist
+*.local
+.DS_Store
+
+# קבצים של לקוחות לא עולים לגיטהב
+*.pdf
+*.doc
+*.docx
+bizmanage-backup-*.json
