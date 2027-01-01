@@ -1203,6 +1203,10 @@ const findAmounts = (line: string) =>
 const HAS_CURRENCY = /₪|ש["״'׳]{1,2}ח|שקל|nis/i;
 const VAT_EXCLUDED = /(?:לא|אינו|אינם|לפני|ללא|\+|בתוספת|פלוס)\s*(?:כולל(?:ים)?\s*)?מע["״'׳]{0,2}מ/;
 const VAT_INCLUDED = /(?<!לא |אינו |אינם )כולל(?:ים)?\s*מע["״'׳]{0,2}מ/;
+const PRIVATE_EVENT = /חתונ|חתן|כלה(?![א-ת])|ב[רת][\s-]*מצוו?ה|ברית|בריתה|חינה|יום הולדת|אירוסי/;
+const BUSINESS_EVENT =
+  /כנס(?![א-ת])|כנסים|פסטיבל|פסטיגל|אירועי? (?:חברה|עסקי)|יום (?:עיון|כיף|גיבוש)|השקה|השקת|תערוכה|סדנ|קונגרס|תדמית|עובדים|גאלה/;
+const COMPANY_NAME = /בע["״'׳]{0,2}מ|חברת|עמות|עיריית|מועצה|מכללת|אוניברסיט|בית ספר/;
 const TOTAL_WORDS = /סה["״'׳]{0,2}כ|סך\s*ה?כו?ל|לתשלום|מחיר סופי|סכום סופי|מחיר כולל|^סכום(?!\s+של)|(?:לאחר|אחרי) ה?הנחה/;
 
 const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
@@ -1287,7 +1291,16 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     return [{ amount: Math.max(...amounts), rank, line: l, index: i }];
   });
   const best = [...candidates].sort((a, b) => b.rank - a.rank || b.amount - a.amount)[0];
-  const isBusiness = /בע["״'׳]{0,2}מ|חברת|עמות|עיריית|מועצה|מכללת|אוניברסיט|בית ספר/.test(name) || /הזמנת רכש/.test(all);
+  // פרטי או עסקי לפי סוג האירוע. מחפשים בשם הקובץ ובראש המסמך, כי בהמשך יש נוסח קבוע שמזכיר הכול
+  const firstPrice = lines.findIndex((l) => HAS_CURRENCY.test(l));
+  const subject = [fileName.replace(/_/g, " "), ...lines.slice(0, firstPrice > 0 ? Math.min(firstPrice, 16) : 16)].join("\n");
+  const vatIncluded = VAT_INCLUDED.test(all);
+  const vatExcluded = VAT_EXCLUDED.test(all);
+  const isCompany = COMPANY_NAME.test(name) || /הזמנת רכש/.test(all);
+  const isPrivateEvent = PRIVATE_EVENT.test(subject);
+  const isBusinessEvent = BUSINESS_EVENT.test(subject);
+  const isBusiness = isCompany || (!isPrivateEvent && (isBusinessEvent || (vatExcluded && !vatIncluded)));
+  const typeUnknown = !isCompany && !isPrivateEvent && !isBusinessEvent;
 
   const photographers = (kind: string) => Number(all.match(new RegExp(`(\\d{1,2})\\s*צלמ[יםות]*\\s*${kind}`))?.[1] ?? 1) || 1;
   const pick = (pattern: RegExp, kind: string, except?: RegExp) => {
@@ -1310,7 +1323,9 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const deposit = lines.find((l) => /מקדמה|בעת חתימת.*על סך/.test(l) && findAmounts(l).length > 0);
 
   const vatRate = vatRateAt(offerDate || eventDate);
-  const excluded = !!best && (VAT_EXCLUDED.test(best.line) || (!VAT_INCLUDED.test(all) && VAT_EXCLUDED.test(all)));
+  // כשלא כתוב כלום: מחיר לפרטי כולל מע״מ, ומחיר לעסק הוא לפני מע״מ
+  const vatUnknown = !vatIncluded && !vatExcluded;
+  const excluded = !!best && (VAT_EXCLUDED.test(best.line) || (!vatIncluded && vatExcluded) || (isBusiness && vatUnknown));
   const fixedTotal = best ? Math.round(excluded ? best.amount * (1 + vatRate) : best.amount) : 0;
 
   const parsed: Partial<ClientRecord> = {
@@ -1340,12 +1355,14 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     parsed.discountPercent = discount;
   }
   const blankForm = /טופס (?:אירוע|פרטים)/.test(all) && fixedTotal === 0;
-  const vatUnknown = fixedTotal > 0 && !VAT_INCLUDED.test(all) && !VAT_EXCLUDED.test(all);
   const warning = blankForm
     ? "זה טופס ולא הצעת מחיר. כדאי ללחוץ ״אל תוסיף״"
-    : vatUnknown
-      ? "לא כתוב בקובץ אם המחיר כולל מע״מ"
-      : "";
+    : [
+        typeUnknown && fixedTotal > 0 && "לא ברור אם הלקוח פרטי או עסקי",
+        isBusiness && vatUnknown && fixedTotal > 0 && "לקוח עסקי: נוסף מע״מ למחיר שבקובץ",
+      ]
+        .filter(Boolean)
+        .join(". ");
   return { parsed, nameFromFile, warning, blankForm };
 };
 
@@ -2170,7 +2187,7 @@ function ClientForm(props: {
         className="max-w-xl mx-auto sm:my-6 min-h-full sm:min-h-0 bg-white sm:rounded-2xl p-4 sm:p-6 space-y-4"
       >
         <h2 className="font-bold text-2xl text-[#22103F]">{props.isNew ? "לקוח חדש" : "עריכת לקוח"}</h2>
-        {draft.fixedTotal > 0 && (
+        {(draft.fixedTotal > 0 || draft.sourceFile) && (
           <div className="bg-[#FFF3C4] rounded-xl p-3">
             <NumberField
               label="מחיר סופי מהקובץ הישן, כולל מע״מ. כל עוד הוא מלא, הוא קובע ולא הפירוט"
@@ -2205,9 +2222,9 @@ function ClientForm(props: {
               className={fieldClass}
             />
           </Field>
-          <Field label="תאריך ההצעה (חובה)">
+          <Field label={draft.sourceFile ? "תאריך ההצעה" : "תאריך ההצעה (חובה)"}>
             <input
-              required
+              required={!draft.sourceFile}
               type="date"
               value={draft.offerDate}
               onChange={(e) => set({ offerDate: e.target.value })}
