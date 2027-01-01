@@ -1,4 +1,5 @@
 import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { APP_VERSION, CHANGELOG, TIPS, type TipKey } from "./news";
 
 /* ---------- סוגי נתונים ---------- */
 
@@ -507,6 +508,63 @@ const downloadBlob = (blob: Blob, name: string) => {
   link.remove();
   setTimeout(() => URL.revokeObjectURL(url), 10000);
   return true;
+};
+
+/* ---------- טיוטות, גיבוי יומי וזיכרון קטן ---------- */
+
+const readLocal = <T,>(key: string, fallback: T): T => {
+  try {
+    return (JSON.parse(localStorage.getItem(key) ?? "null") as T | null) ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
+const writeLocal = (key: string, value: unknown) => {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* אין מקום או אין גישה; האזהרה מוצגת בשמירת הנתונים */
+  }
+};
+
+// בעריכה נשמר רק מה שהשתנה, כדי שתשלום שנרשם אחרי הטיוטה לא יימחק כשממשיכים אותה
+interface Draft {
+  id: string;
+  isNew: boolean;
+  name: string;
+  changes: Partial<ClientRecord>;
+}
+const DRAFTS_KEY = "bizmanage-drafts";
+const readDrafts = () => readLocal<Draft[]>(DRAFTS_KEY, []);
+const removeDraft = (id: string) =>
+  writeLocal(
+    DRAFTS_KEY,
+    readDrafts().filter((d) => d.id !== id),
+  );
+const keepDraft = (client: ClientRecord, original: ClientRecord | undefined) => {
+  const base = original ?? { ...emptyClient(), id: client.id };
+  const changes = Object.fromEntries(
+    Object.entries(client).filter(([key, value]) => value !== base[key as keyof ClientRecord] && !Array.isArray(value)),
+  ) as Partial<ClientRecord>;
+  const others = readDrafts().filter((d) => d.id !== client.id);
+  const changed = Object.keys(changes).length > 0;
+  writeLocal(DRAFTS_KEY, changed ? [{ id: client.id, isNew: !original, name: client.name.trim(), changes }, ...others] : others);
+};
+
+const SNAPSHOT = "backup-";
+const SNAPSHOT_DAYS = 7;
+const listSnapshots = async () => {
+  const keys = await fileStore("readonly", (s) => s.getAllKeys());
+  return keys
+    .map(String)
+    .filter((k) => k.startsWith(SNAPSHOT))
+    .sort()
+    .reverse();
+};
+const saveSnapshot = async (key: string, data: AppData) => {
+  await fileStore("readwrite", (s) => s.put(new Blob([JSON.stringify(data)], { type: "application/json" }), SNAPSHOT + key));
+  const days = (await listSnapshots()).filter((k) => /\d$/.test(k));
+  for (const old of days.slice(SNAPSHOT_DAYS)) await fileStore("readwrite", (s) => s.delete(old));
 };
 
 /* ---------- יצירת PDF ---------- */
@@ -1711,6 +1769,154 @@ function PdfSheet({
   );
 }
 
+const PINK = "bg-[#FF3D7F] text-white rounded-2xl shadow-[0_6px_18px_rgba(255,61,127,.45)]";
+
+function TipBubble(props: { title: string; text: string; onGo?: () => void; onClose: () => void }) {
+  const content = (
+    <>
+      <strong className="block text-lg leading-tight">{props.title}</strong>
+      <span className="text-[15px]">{props.text}</span>
+    </>
+  );
+  return (
+    <div className={`${PINK} flex items-stretch motion-safe:animate-[tip_1.2s_ease-in-out_infinite]`}>
+      {props.onGo ? (
+        <button type="button" onClick={props.onGo} className="flex-1 text-start px-4 py-2.5">
+          {content}
+        </button>
+      ) : (
+        <div className="flex-1 px-4 py-2.5">{content}</div>
+      )}
+      <button type="button" aria-label="סגור את הבועה" onClick={props.onClose} className="w-12 text-2xl shrink-0">
+        ×
+      </button>
+    </div>
+  );
+}
+
+// עוטף את הדבר החדש. הבועה נעלמת לתמיד אחרי לחיצה אחת עליו
+function NewThing(props: { tip: TipKey; seen: string[]; onSeen: (key: TipKey) => void; children: React.ReactNode }) {
+  const tip = TIPS.find((t) => t.key === props.tip);
+  const show = tip && !props.seen.includes(tip.key);
+  // המבנה נשאר זהה עם הבועה ובלעדיה, אחרת הלחיצה הראשונה הייתה בונה את התוכן מחדש ונבלעת
+  return (
+    <div className="space-y-3 md:col-span-2">
+      {show && (
+        <div id="new-thing" className="relative">
+          <TipBubble title="תנסי אותי!" text={tip.text} onClose={() => props.onSeen(tip.key)} />
+          <span aria-hidden className="absolute -bottom-1.5 left-1/2 w-4 h-4 -ml-2 rotate-45 bg-[#FF3D7F]" />
+        </div>
+      )}
+      <div onClickCapture={show ? () => props.onSeen(tip.key) : undefined}>{props.children}</div>
+    </div>
+  );
+}
+
+function WhatsNew({ since, onClose }: { since: string; onClose: () => void }) {
+  const last = CHANGELOG.findIndex((c) => c.version === since);
+  const news = last > 0 ? CHANGELOG.slice(0, last) : CHANGELOG.slice(0, 1);
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#1B0A36]/60 flex items-center justify-center p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="מה חדש"
+    >
+      <div className="bg-[#FFF3C4] rounded-2xl p-5 w-full max-w-sm max-h-[85vh] overflow-y-auto space-y-3">
+        <h2 className="font-bold text-2xl">מה חדש</h2>
+        {news.map((c) => (
+          <div key={c.version}>
+            <p className="font-semibold text-[#62557A]">גרסה {c.version}</p>
+            <ul className="list-disc ps-5 space-y-1.5 pt-1">
+              {c.items.map((item) => (
+                <li key={item}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        ))}
+        <button type="button" autoFocus onClick={onClose} className={`${darkBtn} w-full`}>
+          הבנתי
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function DailyBackups({ current, onRestore }: { current: AppData; onRestore: (data: AppData) => void }) {
+  const [keys, setKeys] = useState<string[]>([]);
+  const [picked, setPicked] = useState<{ key: string; data: AppData } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const refresh = () => listSnapshots().then(setKeys, () => setFailed(true));
+  useEffect(() => {
+    refresh();
+  }, []);
+  const label = (key: string) => {
+    const name = key.slice(SNAPSHOT.length);
+    return name === "before" ? "לפני השחזור האחרון" : `בוקר ${showDate(name)}`;
+  };
+  const pick = async (key: string) => {
+    try {
+      const blob = await readFile(key);
+      if (!blob) throw new Error("missing");
+      setPicked({ key, data: normalizeData(JSON.parse(await blob.text())) });
+    } catch {
+      setFailed(true);
+    }
+  };
+  const restore = async () => {
+    if (!picked) return;
+    try {
+      await saveSnapshot("before", current);
+      onRestore(picked.data);
+      setPicked(null);
+      refresh();
+    } catch {
+      setFailed(true);
+    }
+  };
+
+  return (
+    <section className={cardClass}>
+      <h2 className={titleClass}>גיבוי יומי אוטומטי</h2>
+      <p className="text-[15px] text-[#62557A]">
+        בפתיחה הראשונה בכל יום נשמר עותק, ונשארים {SNAPSHOT_DAYS} הימים האחרונים. העותקים נמצאים בטלפון הזה, ולכן לא עוזרים אם
+        הטלפון אבד.
+      </p>
+      {failed && <p className="text-[#8E1720] font-semibold">לא ניתן לקרוא או לשמור גיבוי במכשיר הזה.</p>}
+      {keys.length === 0 && !failed && <p>הגיבוי הראשון יישמר מחר, אחרי שיהיו נתונים.</p>}
+      <div className="flex gap-2 flex-wrap">
+        {keys.map((key) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={picked?.key === key}
+            onClick={() => pick(key)}
+            className={choiceBtn(picked?.key === key)}
+          >
+            {label(key)}
+          </button>
+        ))}
+      </div>
+      {picked && (
+        <div className="bg-[#FFF3C4] rounded-xl p-4 space-y-3">
+          <p>
+            {label(picked.key)}: {picked.data.clients.length} הצעות, {picked.data.expenses.length} הוצאות. עכשיו יש{" "}
+            {current.clients.length} הצעות, {current.expenses.length} הוצאות. קבצים שצורפו ונמחקו לא יחזרו.
+          </p>
+          <div className="flex gap-2">
+            <button type="button" onClick={restore} className={darkBtn}>
+              חזור ליום הזה
+            </button>
+            <button type="button" onClick={() => setPicked(null)} className={softBtn}>
+              ביטול
+            </button>
+          </div>
+        </div>
+      )}
+    </section>
+  );
+}
+
 function BusinessSettings({
   businesses,
   onChange,
@@ -1795,9 +2001,19 @@ function BusinessSettings({
   );
 }
 
-function ClientForm(props: { initial: ClientRecord; isNew: boolean; onSave: (c: ClientRecord) => void; onCancel: () => void }) {
+function ClientForm(props: {
+  initial: ClientRecord;
+  isNew: boolean;
+  onSave: (c: ClientRecord) => void;
+  onCancel: () => void;
+  onDraft: (c: ClientRecord) => void;
+}) {
   const [draft, setDraft] = useState(props.initial);
   const set = (patch: Partial<ClientRecord>) => setDraft((prev) => ({ ...prev, ...patch }));
+  const { initial, onDraft } = props;
+  useEffect(() => {
+    if (draft !== initial) onDraft(draft);
+  }, [draft, initial, onDraft]);
 
   return (
     <div className="fixed inset-0 z-40 bg-[#1B0A36]/60 overflow-y-auto" role="dialog" aria-modal="true" aria-label="פרטי לקוח">
@@ -1899,6 +2115,7 @@ function ClientForm(props: { initial: ClientRecord; isNew: boolean; onSave: (c: 
   );
 }
 
+const TAB_ORDER: Tab[] = ["today", "clients", "expenses", "reports", "templates"];
 const MONTHS = ["ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳", "דצמ׳"];
 
 function DateBlock({ iso }: { iso: string }) {
@@ -2967,6 +3184,22 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
 
   const { clients, expenses } = data;
 
+  const [drafts, setDrafts] = useState(readDrafts);
+  const [tipsSeen, setTipsSeen] = useState(() => readLocal<string[]>("bizmanage-tips-seen", []));
+  const [seenVersion, setSeenVersion] = useState(() => readLocal("bizmanage-seen-version", ""));
+  const [externalBackup, setExternalBackup] = useState(() => readLocal("bizmanage-last-backup", ""));
+  const markTip = useCallback((key: TipKey) => {
+    setTipsSeen((prev) => {
+      const next = prev.includes(key) ? prev : [...prev, key];
+      writeLocal("bizmanage-tips-seen", next);
+      return next;
+    });
+  }, []);
+  const closeNews = () => {
+    writeLocal("bizmanage-seen-version", APP_VERSION);
+    setSeenVersion(APP_VERSION);
+  };
+
   const showToast = useCallback((msg: string) => {
     clearTimeout(toastTimer.current);
     setToastMessage(msg);
@@ -3017,10 +3250,58 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     };
   }, [saveNow]);
 
+  // גיבוי יומי: המצב של הבוקר, לפני השינויים של היום
+  useEffect(() => {
+    if (latest.current.clients.length + latest.current.expenses.length === 0) return;
+    const morning = latest.current;
+    listSnapshots()
+      .then((keys) => (keys.includes(SNAPSHOT + today) ? undefined : saveSnapshot(today, morning)))
+      .catch(() => undefined);
+  }, [today]);
+
+  // גרסה חדשה נכנסת לבד, בפתיחה או בחזרה לאפליקציה, ורק כשלא באמצע משהו
+  const busy = useRef(false);
+  useEffect(() => {
+    if (!import.meta.env.PROD) return;
+    let leftAt = 0;
+    const check = async () => {
+      try {
+        const res = await fetch("./version.json", { cache: "no-store" });
+        const { version } = (await res.json()) as { version: string };
+        if (version === APP_VERSION || busy.current || sessionStorage.getItem("bizmanage-updated") === version) return;
+        sessionStorage.setItem("bizmanage-updated", version);
+        saveNow();
+        location.reload();
+      } catch {
+        /* אין אינטרנט: ממשיכים עם הגרסה השמורה */
+      }
+    };
+    const onVisibility = () => {
+      if (document.hidden) leftAt = Date.now();
+      else if (Date.now() - leftAt > 60000) check();
+    };
+    check();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, [saveNow]);
+
   // כפתור החזרה של הטלפון סוגר את החלון העליון במקום לצאת מהאפליקציה
   const layers = useRef({ message: false, form: false, client: false, review: false });
   const backGuard = useRef(false);
   const anyLayer = message !== null || form !== null || openId !== null || importItems !== null;
+  useEffect(() => {
+    busy.current =
+      message !== null ||
+      form !== null ||
+      importItems !== null ||
+      importProgress !== null ||
+      restoreCandidate !== null ||
+      pendingFile !== null ||
+      expenseVendor + expenseAmount !== "";
+  });
+  useEffect(() => {
+    if (form === null) setDrafts(readDrafts());
+  }, [form]);
   useEffect(() => {
     layers.current = { message: message !== null, form: form !== null, client: openId !== null, review: importItems !== null };
     if (!anyLayer || backGuard.current) return;
@@ -3090,8 +3371,20 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       ...prev,
       clients: isNew ? [record, ...prev.clients] : prev.clients.map((c) => (c.id === record.id ? record : c)),
     }));
+    removeDraft(record.id);
     setForm(null);
     if (isNew) openClient(record.id);
+  };
+
+  const originalOf = (id: string) => latest.current.clients.find((c) => c.id === id);
+  const onDraft = useCallback((c: ClientRecord) => keepDraft(c, originalOf(c.id)), []);
+  const openDrafts = drafts.filter((d) => d.isNew || clients.some((c) => c.id === d.id));
+  const resumeDraft = (d: Draft) =>
+    setForm({ client: { ...(originalOf(d.id) ?? emptyClient()), ...d.changes, id: d.id }, isNew: d.isNew });
+  const editClient = (c: ClientRecord) => {
+    const draft = openDrafts.find((d) => d.id === c.id);
+    if (draft) resumeDraft(draft);
+    else setForm({ client: c, isNew: false });
   };
 
   const pickOldQuotes = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -3241,6 +3534,10 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         new Blob([JSON.stringify({ app: "bizmanage", data, files })], { type: "application/json" }),
         `bizmanage-backup-${todayIso()}.json`,
       );
+      if (done) {
+        writeLocal("bizmanage-last-backup", todayIso());
+        setExternalBackup(todayIso());
+      }
       if (done) showToast(missing ? `הגיבוי ירד, אבל ${missing} קבצים לא נמצאו במכשיר` : "קובץ הגיבוי ירד. שמרי אותו בדרייב");
     } catch {
       showToast("יצירת הגיבוי נכשלה");
@@ -3403,6 +3700,10 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     </select>
   );
 
+  // בועה אחת בכל רגע: קודם מה שחדש במסך הזה, ואז מה שמחכה בלשונית אחרת
+  const unseen = TIPS.filter((t) => !tipsSeen.includes(t.key));
+  const lead = unseen.some((t) => t.tab === activeTab) ? undefined : unseen[0];
+
   const titles: Record<Tab, string> = {
     today: new Date(`${today}T12:00`).toLocaleDateString("he-IL", { weekday: "long", day: "numeric", month: "long" }),
     clients: "לקוחות",
@@ -3442,13 +3743,19 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       {message && !message.pdf && <MessageSheet message={message} onClose={() => setMessage(null)} onCopy={copyText} />}
       {form && (
         <ClientForm
-          key={form.client.id}
+          key={`form-${form.client.id}`}
           initial={form.client}
           isNew={form.isNew}
           onSave={saveClient}
-          onCancel={() => setForm(null)}
+          onDraft={onDraft}
+          onCancel={() => {
+            removeDraft(form.client.id);
+            setForm(null);
+          }}
         />
       )}
+
+      {seenVersion !== APP_VERSION && !demo && !form && !message && <WhatsNew since={seenVersion} onClose={closeNews} />}
 
       {importItems && !form && (
         <ImportReview
@@ -3491,7 +3798,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
           templates={{ quote: data.quoteTemplate, contract: data.contractTemplate }}
           onUpdate={(patch) => updateClient(openedClient.id, patch)}
           onSend={setMessage}
-          onEdit={() => setForm({ client: openedClient, isNew: false })}
+          onEdit={() => editClient(openedClient)}
           onBack={() => setOpenId(null)}
           onDelete={() => {
             deleteFile(openedClient.fileId);
@@ -3502,11 +3809,14 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
           showToast={showToast}
         />
       ) : (
-        <div className="pb-28">
+        <div className={lead ? "pb-48" : "pb-28"}>
           <header className="bg-[#2A1052] text-white">
             <div className="max-w-5xl mx-auto px-4 pt-5 pb-5 flex items-center justify-between gap-3">
               <div>
-                <p className="text-sm text-[#DCD2EE]">BizManage{demo && " • הדמיה עם נתוני דוגמה"}</p>
+                <p className="text-sm text-[#DCD2EE]">
+                  BizManage • גרסה {APP_VERSION}
+                  {demo && " • הדמיה עם נתוני דוגמה"}
+                </p>
                 <h1 className="text-2xl sm:text-3xl font-bold leading-tight">{titles[activeTab]}</h1>
               </div>
               <button
@@ -3523,6 +3833,38 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
             {saveFailed && (
               <div role="alert" className="bg-[#FBEAEB] text-[#8E1720] font-semibold p-4 rounded-2xl">
                 הנתונים לא נשמרים במכשיר הזה. כדאי להוריד גיבוי בלשונית הדוחות לפני שסוגרים.
+              </div>
+            )}
+
+            {(activeTab === "today" || activeTab === "clients") &&
+              openDrafts.map((d) => (
+                <div key={d.id} className="bg-[#FFF3C4] rounded-2xl p-4 flex items-center justify-between gap-3 flex-wrap">
+                  <p>
+                    {d.isNew ? "הצעה שלא נשמרה" : "עריכה שלא נשמרה"}: <strong>{d.name || "בלי שם"}</strong>
+                  </p>
+                  <div className="flex gap-2">
+                    <button type="button" onClick={() => resumeDraft(d)} className={darkBtn}>
+                      המשיכי
+                    </button>
+                    <ConfirmButton
+                      label="מחק"
+                      confirmLabel="למחוק את הטיוטה?"
+                      onConfirm={() => {
+                        removeDraft(d.id);
+                        setDrafts(readDrafts());
+                      }}
+                    />
+                  </div>
+                </div>
+              ))}
+            {activeTab === "today" && clients.length > 0 && !(externalBackup && daysBetween(externalBackup, today) < 7) && (
+              <div className="bg-white rounded-2xl p-4 flex items-center justify-between gap-3">
+                <p className="text-[15px]">
+                  {externalBackup ? `גיבוי אחרון מחוץ לטלפון: ${showDate(externalBackup)}` : "עוד אין גיבוי מחוץ לטלפון"}
+                </p>
+                <button type="button" onClick={downloadBackup} className={`${softBtn} shrink-0`}>
+                  הורד גיבוי
+                </button>
               </div>
             )}
 
@@ -3599,29 +3941,31 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     </button>
                   ))}
                 </div>
-                <div className="flex items-center justify-between">
-                  <p className="text-sm text-[#62557A]">
-                    {listMode === "customers"
-                      ? `${customers.length} לקוחות, ${filteredClients.length} הצעות`
-                      : `${filteredClients.length} מתוך ${clients.length} הצעות`}
-                  </p>
-                  <button
-                    type="button"
-                    onClick={() => importRef.current?.click()}
-                    className={`${button} text-[#2A1052] hover:bg-[#ECE7F5]`}
-                  >
-                    ייבוא הצעות ישנות
-                  </button>
-                  <input
-                    ref={importRef}
-                    type="file"
-                    multiple
-                    accept=".pdf,.doc,.docx,image/*"
-                    aria-label="ייבוא הצעות ישנות"
-                    onChange={pickOldQuotes}
-                    className="hidden"
-                  />
-                </div>
+                <NewThing tip="import" seen={tipsSeen} onSeen={markTip}>
+                  <div className="flex items-center justify-between">
+                    <p className="text-sm text-[#62557A]">
+                      {listMode === "customers"
+                        ? `${customers.length} לקוחות, ${filteredClients.length} הצעות`
+                        : `${filteredClients.length} מתוך ${clients.length} הצעות`}
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => importRef.current?.click()}
+                      className={`${button} text-[#2A1052] hover:bg-[#ECE7F5]`}
+                    >
+                      ייבוא הצעות ישנות
+                    </button>
+                    <input
+                      ref={importRef}
+                      type="file"
+                      multiple
+                      accept=".pdf,.doc,.docx,image/*"
+                      aria-label="ייבוא הצעות ישנות"
+                      onChange={pickOldQuotes}
+                      className="hidden"
+                    />
+                  </div>
+                </NewThing>
                 {filteredClients.length === 0 ? (
                   <div className={`${cardClass} text-center text-[#62557A]`}>
                     {clients.length === 0 ? "אין עדיין לקוחות. מתחילים בכפתור ״+ לקוח חדש״." : "אין לקוחות שמתאימים לסינון."}
@@ -3846,6 +4190,15 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     />
                   </section>
                 </div>
+                <NewThing tip="backup" seen={tipsSeen} onSeen={markTip}>
+                  <DailyBackups
+                    current={data}
+                    onRestore={(restored) => {
+                      setData(restored);
+                      showToast("הנתונים חזרו ליום שנבחר");
+                    }}
+                  />
+                </NewThing>
                 <section className={cardClass}>
                   <h2 className={titleClass}>גיבוי וייצוא</h2>
                   <p className="text-[15px] text-[#62557A]">
@@ -3891,11 +4244,13 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
 
             {activeTab === "templates" && (
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
-                <BusinessSettings
-                  businesses={data.businesses}
-                  onChange={(businesses) => update({ businesses })}
-                  onLogo={setLogo}
-                />
+                <NewThing tip="logo" seen={tipsSeen} onSeen={markTip}>
+                  <BusinessSettings
+                    businesses={data.businesses}
+                    onChange={(businesses) => update({ businesses })}
+                    onLogo={setLogo}
+                  />
+                </NewThing>
                 {data.packages.map((pkg) => (
                   <section key={pkg.id} className={cardClass}>
                     <h2 className={titleClass}>{pkg.title}</h2>
@@ -3946,11 +4301,48 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     </Field>
                   </div>
                 </section>
+                <section className={`${cardClass} md:col-span-2`}>
+                  <h2 className={titleClass}>גרסה {APP_VERSION}</h2>
+                  <p className="text-[15px] text-[#62557A]">גרסה חדשה נכנסת לבד כשפותחים את האפליקציה עם אינטרנט.</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      writeLocal("bizmanage-tips-seen", []);
+                      setTipsSeen([]);
+                      setSeenVersion("");
+                    }}
+                    className={softBtn}
+                  >
+                    הראי לי שוב מה חדש
+                  </button>
+                </section>
               </div>
             )}
           </main>
 
           <nav aria-label="ניווט ראשי" className="fixed bottom-0 inset-x-0 bg-white border-t border-[#DDD5EA] px-2 py-1.5 z-30">
+            {lead && (
+              <div className="absolute bottom-full inset-x-0 pb-3 px-3 pointer-events-none">
+                <div className="relative max-w-xl mx-auto">
+                  <div className="pointer-events-auto">
+                    <TipBubble
+                      title="יש כאן חדש"
+                      text="לחצי ואראה לך"
+                      onGo={() => {
+                        goToTab(lead.tab);
+                        setTimeout(() => document.getElementById("new-thing")?.scrollIntoView({ block: "center" }), 50);
+                      }}
+                      onClose={() => markTip(lead.key)}
+                    />
+                  </div>
+                  <span
+                    aria-hidden
+                    className="absolute -bottom-1.5 w-4 h-4 rotate-45 bg-[#FF3D7F]"
+                    style={{ right: `calc(${(TAB_ORDER.indexOf(lead.tab) + 0.5) * 20}% - 8px)` }}
+                  />
+                </div>
+              </div>
+            )}
             <div className="max-w-xl mx-auto grid grid-cols-5 gap-1">
               {(
                 [

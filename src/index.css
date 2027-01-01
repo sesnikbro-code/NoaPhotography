@@ -5,3 +5,9 @@
 body {
   background: #f3f0f8;
 }
+
+@keyframes tip {
+  50% {
+    transform: translateY(-4px);
+  }
+}
