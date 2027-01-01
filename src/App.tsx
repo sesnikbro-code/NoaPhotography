@@ -1323,10 +1323,15 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const deposit = lines.find((l) => /מקדמה|בעת חתימת.*על סך/.test(l) && findAmounts(l).length > 0);
 
   const vatRate = vatRateAt(offerDate || eventDate);
-  // כשלא כתוב כלום: מחיר לפרטי כולל מע״מ, ומחיר לעסק הוא לפני מע״מ
+  // מחיר לפרטי תמיד כולל מע״מ. לעסק המע״מ נוסף, אלא אם כתוב שהוא כבר כלול
   const vatUnknown = !vatIncluded && !vatExcluded;
-  const excluded = !!best && (VAT_EXCLUDED.test(best.line) || (!vatIncluded && vatExcluded) || (isBusiness && vatUnknown));
-  const fixedTotal = best ? Math.round(excluded ? best.amount * (1 + vatRate) : best.amount) : 0;
+  const excluded = !!best && (VAT_EXCLUDED.test(best.line) || !vatIncluded);
+  const asWritten = best?.amount ?? 0;
+  const totals: Record<ClientType, number> = {
+    פרטי: Math.round(asWritten),
+    עסקי: Math.round(excluded ? asWritten * (1 + vatRate) : asWritten),
+  };
+  const fixedTotal = totals[isBusiness ? "עסקי" : "פרטי"];
 
   const parsed: Partial<ClientRecord> = {
     name,
@@ -1342,8 +1347,8 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const parts = (stills?.price ?? 0) + (video?.price ?? 0) + (editing?.price ?? 0) + (album?.price ?? 0);
   const expected = [1, 1 + vatRate].map((f) => Math.round(parts * (1 - discount / 100) * f));
   if (parts > 0 && expected.some((x) => Math.abs(x - fixedTotal) <= 2)) {
-    // ללקוח פרטי המחירים באפליקציה כוללים מע״מ
-    const factor = excluded && !isBusiness ? 1 + vatRate : 1;
+    // בהצעה לעסק המחירים באפליקציה הם לפני מע״מ
+    const factor = isBusiness && !excluded ? 1 / (1 + vatRate) : 1;
     const each = (x: { price: number; count: number } | null) => (x ? Math.round((x.price * factor * 100) / x.count) / 100 : 0);
     parsed.stillPhotographers = stills?.count ?? 0;
     parsed.stillPrice = each(stills);
@@ -1359,11 +1364,12 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     ? "זה טופס ולא הצעת מחיר. כדאי ללחוץ ״אל תוסיף״"
     : [
         typeUnknown && fixedTotal > 0 && "לא ברור אם הלקוח פרטי או עסקי",
+        !isBusiness && vatExcluded && "כתוב בקובץ שהמחיר לא כולל מע״מ, ונשמר כמו שהוא כי הלקוח פרטי",
         isBusiness && vatUnknown && fixedTotal > 0 && "לקוח עסקי: נוסף מע״מ למחיר שבקובץ",
       ]
         .filter(Boolean)
         .join(". ");
-  return { parsed, nameFromFile, warning, blankForm };
+  return { parsed, totals, nameFromFile, warning, blankForm };
 };
 
 interface ImportItem {
@@ -1373,6 +1379,7 @@ interface ImportItem {
   text: string;
   note: string; // למה כדאי לבדוק את ההצעה הזאת
   duplicate: boolean;
+  totals?: Record<ClientType, number>; // המחיר הסופי לפי סוג הלקוח
 }
 
 const describeGaps = (c: ClientRecord) => {
@@ -1406,7 +1413,7 @@ const readImportFiles = async (
   for (const [p, count] of seen) if (count >= 3 && count > read.length / 2) ownPhones.add(p);
 
   return read.map(({ file, text, images, note }) => {
-    const { parsed, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones);
+    const { parsed, totals, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones);
     const client: ClientRecord = {
       ...emptyClient(),
       stillPhotographers: 0,
@@ -1428,6 +1435,7 @@ const readImportFiles = async (
           ? warning
           : [describeGaps(client) || (nameFromFile && "השם נלקח משם הקובץ"), warning].filter(Boolean).join(". ")),
       duplicate,
+      totals,
     };
   });
 };
@@ -2518,6 +2526,41 @@ function ProgressSteps({ client: c, summary: s }: { client: ClientRecord; summar
   );
 }
 
+type TypeView = "הכל" | ClientType;
+
+// הפרדה בין פרטיים לעסקיים, עם מספר ההצעות בכל צד
+function TypeTabs({
+  value,
+  onChange,
+  clients,
+}: {
+  value: TypeView;
+  onChange: (value: TypeView) => void;
+  clients: ClientRecord[];
+}) {
+  const business = clients.filter((c) => c.clientType === "עסקי").length;
+  const tabs: [TypeView, string, number][] = [
+    ["הכל", "הכל", clients.length],
+    ["פרטי", "פרטיים", clients.length - business],
+    ["עסקי", "עסקיים", business],
+  ];
+  return (
+    <div className="grid grid-cols-3 gap-1 bg-[#E3DBF0] rounded-xl p-1" role="group" aria-label="פרטיים או עסקיים">
+      {tabs.map(([key, label, count]) => (
+        <button
+          key={key}
+          type="button"
+          aria-pressed={value === key}
+          onClick={() => onChange(key)}
+          className={`${button} px-1 flex items-center justify-center gap-1 ${value === key ? "bg-[#2A1052] text-white" : "text-[#4B3E63]"}`}
+        >
+          {label} <span className="tabular-nums">({count})</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
 type DealResult = ClientRecord["result"];
 const RESULT_OPTIONS: [DealResult, string][] = [
   ["archived", "נסגרה ושולמה"],
@@ -2542,11 +2585,16 @@ function ImportReview({
   showToast: (msg: string) => void;
 }) {
   const [aiProgress, setAiProgress] = useState<number | null>(null);
+  const [typeView, setTypeView] = useState<TypeView>("הכל");
+  const shown = items.filter((x) => typeView === "הכל" || x.client.clientType === typeView);
   const edit = (id: string, patch: Partial<ClientRecord>) =>
     onChange((prev) =>
       prev.map((x) => {
         if (x.client.id !== id) return x;
         const client = { ...x.client, ...patch };
+        // החלפה בין פרטי לעסקי מעדכנת את המחיר, אלא אם כבר תוקן ביד
+        if (patch.clientType && x.totals && x.client.fixedTotal === x.totals[x.client.clientType])
+          client.fixedTotal = x.totals[patch.clientType];
         return { ...x, client, note: patch.result === undefined ? describeGaps(client) : x.note };
       }),
     );
@@ -2615,7 +2663,12 @@ function ImportReview({
           </div>
         )}
 
-        {items.map(({ client: c, note, duplicate }) => (
+        <div className="sticky top-0 z-10 bg-[#F3F0F8] py-2 -my-2">
+          <TypeTabs value={typeView} onChange={setTypeView} clients={items.map((x) => x.client)} />
+        </div>
+        {shown.length === 0 && <p className={`${cardClass} text-center text-[#62557A]`}>אין כאן הצעות.</p>}
+
+        {shown.map(({ client: c, note, duplicate }) => (
           <section key={c.id} className={cardClass}>
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
@@ -2637,17 +2690,24 @@ function ImportReview({
                   <input value={c.name} onChange={(e) => edit(c.id, { name: e.target.value })} className={fieldClass} />
                 </Field>
               </div>
+              <div className="col-span-2 grid grid-cols-2 gap-2" role="group" aria-label="סוג לקוח">
+                {(["פרטי", "עסקי"] as const).map((type) => (
+                  <button
+                    key={type}
+                    type="button"
+                    aria-pressed={c.clientType === type}
+                    onClick={() => {
+                      if (c.clientType === type) return;
+                      edit(c.id, { clientType: type });
+                      if (typeView !== "הכל") showToast(type === "פרטי" ? "עבר לפרטיים" : "עבר לעסקיים");
+                    }}
+                    className={choiceBtn(c.clientType === type)}
+                  >
+                    {type}
+                  </button>
+                ))}
+              </div>
               <NumberField label="מחיר סופי כולל מע״מ (₪)" value={c.fixedTotal} onChange={(n) => edit(c.id, { fixedTotal: n })} />
-              <Field label="סוג לקוח">
-                <select
-                  value={c.clientType}
-                  onChange={(e) => edit(c.id, { clientType: e.target.value as ClientType })}
-                  className={fieldClass}
-                >
-                  <option value="פרטי">פרטי</option>
-                  <option value="עסקי">עסקי</option>
-                </select>
-              </Field>
               <Field label="תאריך ההצעה">
                 <input
                   type="date"
@@ -3324,7 +3384,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   const [openId, setOpenId] = useState<string | null>(null);
   const [message, setMessage] = useState<OutgoingMessage | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
-  const [typeFilter, setTypeFilter] = useState<"הכל" | ClientType>("הכל");
+  const [typeFilter, setTypeFilter] = useState<TypeView>("הכל");
   const [yearFilter, setYearFilter] = useState("הכל");
   const [stageFilter, setStageFilter] = useState<"all" | "late" | Stage>("all");
   const [form, setForm] = useState<{ client: ClientRecord; isNew: boolean } | null>(null);
@@ -3833,18 +3893,21 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     return [...clients].sort((a, b) => (key(a) < key(b) ? 1 : key(a) > key(b) ? -1 : 0));
   }, [clients, showList]);
 
-  const filteredClients = useMemo(() => {
+  const bothTypes = useMemo(() => {
     const words = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
     return sortedClients.filter((c) => {
       const s = summarize(c, today);
       return (
         (stageFilter === "all" || (stageFilter === "late" ? s.overdue : s.stage === stageFilter)) &&
-        (typeFilter === "הכל" || c.clientType === typeFilter) &&
         (yearFilter === "הכל" || s.year === yearFilter) &&
         words.every((w) => s.searchText.includes(w))
       );
     });
-  }, [sortedClients, searchQuery, stageFilter, typeFilter, yearFilter, today]);
+  }, [sortedClients, searchQuery, stageFilter, yearFilter, today]);
+  const filteredClients = useMemo(
+    () => (typeFilter === "הכל" ? bothTypes : bothTypes.filter((c) => c.clientType === typeFilter)),
+    [bothTypes, typeFilter],
+  );
 
   const customers = useMemo(() => (listMode === "customers" ? groupCustomers(filteredClients) : []), [filteredClients, listMode]);
 
@@ -4089,10 +4152,11 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     aria-label="חיפוש לקוח"
                     className={fieldClass}
                   />
+                  <TypeTabs value={typeFilter} onChange={setTypeFilter} clients={bothTypes} />
                   <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1">
                     {(
                       [
-                        ["all", "הכל"],
+                        ["all", "כל המצבים"],
                         ["late", "באיחור"],
                         ["offer", "הצעות פתוחות"],
                         ["active", "בעבודה"],
@@ -4111,19 +4175,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                       </button>
                     ))}
                   </div>
-                  <div className="grid grid-cols-2 gap-2">
-                    <select
-                      value={typeFilter}
-                      onChange={(e) => setTypeFilter(e.target.value as typeof typeFilter)}
-                      aria-label="סינון לפי סוג לקוח"
-                      className={fieldClass}
-                    >
-                      <option value="הכל">פרטיים ועסקיים</option>
-                      <option value="פרטי">פרטיים</option>
-                      <option value="עסקי">עסקיים</option>
-                    </select>
-                    {yearSelect}
-                  </div>
+                  {yearSelect}
                   <div className="grid grid-cols-2 gap-1 bg-[#E3DBF0] rounded-xl p-1">
                     {(
                       [

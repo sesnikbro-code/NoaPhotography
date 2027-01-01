@@ -1,7 +1,14 @@
 // בכל שינוי: להעלות את APP_VERSION, להוסיף רשומה בראש CHANGELOG, ובועה ב-TIPS אם יש כפתור חדש
-export const APP_VERSION = "1.4";
+export const APP_VERSION = "1.5";
 
 export const CHANGELOG: { version: string; items: string[] }[] = [
+  {
+    version: "1.5",
+    items: [
+      "כפתורי הפרדה בין פרטיים לעסקיים, ברשימת הלקוחות ובמסך הייבוא",
+      "מחיר ללקוח פרטי תמיד כולל מע״מ. החלפה בין פרטי לעסקי בייבוא מעדכנת את המחיר לבד",
+    ],
+  },
   {
     version: "1.4",
     items: [
