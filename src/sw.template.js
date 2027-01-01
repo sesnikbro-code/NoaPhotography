@@ -48,7 +48,7 @@ self.addEventListener("fetch", (e) => {
   if (req.method !== "GET" || url.pathname.endsWith("/version.json")) return;
   if (url.origin === location.origin) {
     if (!url.href.startsWith(self.registration.scope)) return;
-    e.respondWith(req.mode === "navigate" ? openPage(req) : savedFirst(req, SHELL));
+    e.respondWith(req.mode === "navigate" ? openPage(req) : savedFirst(req, url.pathname.includes("/ocr/") ? LIBS : SHELL));
   } else if (/^(fonts\.(googleapis|gstatic)\.com|cdnjs\.cloudflare\.com)$/.test(url.hostname)) {
     e.respondWith(savedFirst(req, LIBS));
   }

@@ -20,5 +20,21 @@ const offline = (): Plugin => ({
   },
 });
 
+// קבצי המנוע שקורא טקסט מתמונות. נטענים רק כשמייבאים תמונה או קובץ סרוק
+const OCR_FILES = {
+  "worker.min.js": "tesseract.js/dist/worker.min.js",
+  "tesseract-core-simd-lstm.wasm.js": "tesseract.js-core/tesseract-core-simd-lstm.wasm.js",
+  "heb.traineddata.gz": "@tesseract.js-data/heb/4.0.0_best_int/heb.traineddata.gz",
+  "eng.traineddata.gz": "@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz",
+};
+const ocr = (): Plugin => ({
+  name: "ocr",
+  apply: "build",
+  generateBundle() {
+    for (const [name, path] of Object.entries(OCR_FILES))
+      this.emitFile({ type: "asset", fileName: `ocr/${name}`, source: readFileSync(`node_modules/${path}`) });
+  },
+});
+
 // base יחסי: אותו build עובד בכל כתובת אירוח, גם בתוך תיקייה
-export default defineConfig({ base: "./", plugins: [react(), offline()] });
+export default defineConfig({ base: "./", plugins: [react(), ocr(), offline()] });

@@ -1,4 +1,5 @@
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { closeReaders, readImages } from "./ocr";
 import { APP_VERSION, CHANGELOG, TIPS, type TipKey } from "./news";
 import { HELP, type HelpTopic } from "./help";
 
@@ -19,8 +20,6 @@ interface Payment {
   amount: number;
 }
 
-type CreditTerms = "" | "שוטף" | "שוטף +30" | "שוטף +60"; // ריק = לא נבחר
-
 interface ClientRecord {
   id: string;
   name: string;
@@ -38,7 +37,12 @@ interface ClientRecord {
   discountPercent: number;
   contractSigned: boolean;
   poNumber: string;
-  creditTerms: CreditTerms;
+  creditTerms: string; // "שוטף +30" וכדומה. ריק = לא נבחר
+  contactName: string;
+  email: string;
+  eventName: string;
+  services: string; // מה כלול, מתוך הצעה ישנה
+  hours: string;
   depositAmount: number;
   payments: Payment[];
   invoiceDate: string;
@@ -206,7 +210,7 @@ const getDueDate = (c: ClientRecord) => {
   if (c.clientType === "עסקי") {
     if (!c.invoiceDate) return "";
     // שוטף: סוף החודש של החשבונית, ועוד הימים שסוכמו
-    if (c.creditTerms) return addDays(endOfMonth(c.invoiceDate), Number(c.creditTerms.match(/\d+/)?.[0] ?? 0));
+    if (/^שוטף/.test(c.creditTerms)) return addDays(endOfMonth(c.invoiceDate), Number(c.creditTerms.match(/\d+/)?.[0] ?? 0));
     return addDays(c.invoiceDate, BUSINESS_CREDIT_DAYS);
   }
   return c.eventDate ? addDays(c.eventDate, 1) : "";
@@ -234,8 +238,10 @@ const getStatus = (c: ClientRecord): { text: string; tone: Tone } => {
 };
 
 const getPaymentTerms = (c: ClientRecord) => {
-  if (c.clientType === "עסקי" && c.creditTerms) return c.creditTerms;
-  if (c.clientType === "עסקי") return "תשלום לאחר הפקת חשבונית, בכפוף להזמנת רכש או חתימה";
+  // הספירה מתחילה כשהחשבונית נשלחת לבית העסק, והתנאים משתנים בין עסק לעסק
+  if (c.clientType === "עסקי" && c.creditTerms)
+    return /^שוטף(?:\s*\+\s*\d+)?$/.test(c.creditTerms.trim()) ? `${c.creditTerms.trim()} ממועד שליחת החשבונית` : c.creditTerms;
+  if (c.clientType === "עסקי") return "לפי התנאים שסוכמו עם בית העסק, ממועד שליחת החשבונית";
   return c.depositAmount > 0
     ? `מקדמה ${money(c.depositAmount)} במועד החתימה, והיתרה יום לאחר האירוע`
     : "מקדמה במועד החתימה, והיתרה יום לאחר האירוע";
@@ -267,6 +273,11 @@ const emptyClient = (): ClientRecord => ({
   contractSigned: false,
   poNumber: "",
   creditTerms: "",
+  contactName: "",
+  email: "",
+  eventName: "",
+  services: "",
+  hours: "",
   depositAmount: 0,
   payments: [],
   invoiceDate: "",
@@ -287,6 +298,8 @@ const emptyClient = (): ClientRecord => ({
 });
 
 const emptyBusiness = (): Business => ({ id: newId("business"), name: "", logo: "", phone: "", email: "", taxId: "" });
+
+const showPhone = (phone: string) => phone.replace(/^972(\d{2})(\d{3})/, "0$1-$2-");
 
 const normalizePhone = (phone: string) => {
   const digits = phone.replace(/\D/g, "").replace(/^00/, "");
@@ -334,7 +347,19 @@ const summarize = (c: ClientRecord, today: string): Summary => {
             ? "done"
             : "active",
     status,
-    searchText: [c.name, c.phone, `0${c.phone.slice(3)}`, showDate(c.eventDate), status.text].join(" ").toLowerCase(),
+    searchText: [
+      c.name,
+      c.contactName,
+      c.email,
+      c.eventName,
+      c.services,
+      c.phone,
+      `0${c.phone.slice(3)}`,
+      showDate(c.eventDate),
+      status.text,
+    ]
+      .join(" ")
+      .toLowerCase(),
   };
   summaryCache.set(c, { today, value });
   return value;
@@ -494,6 +519,34 @@ const dataUrlToBlob = (url: string) => {
 };
 
 // צילום מהטלפון שוקל כמה מגה; מוקטן לגודל שעדיין קריא
+// המחיר כמו שנהוג לדבר עליו: לפרטי כולל מע״מ, לעסקי לפני מע״מ
+const getQuotedPrice = (c: ClientRecord) =>
+  c.clientType === "עסקי" ? Math.round(getTotal(c) / (1 + vatRateOf(c))) : getTotal(c);
+const quotedLabel = (c: ClientRecord) => (c.clientType === "עסקי" ? "לפני מע״מ" : "כולל מע״מ");
+const fromQuotedPrice = (c: ClientRecord, price: number) =>
+  c.clientType === "עסקי" ? Math.round(price * (1 + vatRateOf(c))) : price;
+
+const crewText = (c: ClientRecord) =>
+  [
+    c.stillPhotographers > 0 && (c.sourceFile || c.stillPrice > 0) && `${c.stillPhotographers} סטילס`,
+    c.videoPhotographers > 0 && (c.sourceFile || c.videoPrice > 0) && `${c.videoPhotographers} וידאו`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+const servicesText = (c: ClientRecord) =>
+  c.services ||
+  [
+    c.stillPhotographers * c.stillPrice > 0 && "צילום סטילס",
+    c.videoPhotographers * c.videoPrice > 0 && "צילום וידאו",
+    c.editingPrice > 0 && "עריכה",
+    c.extrasNote,
+  ]
+    .filter(Boolean)
+    .join(", ");
+
+const contactText = (c: ClientRecord) => [c.contactName, c.phone && showPhone(c.phone), c.email].filter(Boolean).join(" • ");
+
 const shrinkImage = async (file: File): Promise<PendingFile> => {
   if (!file.type.startsWith("image/")) return { blob: file, name: file.name };
   try {
@@ -950,8 +1003,11 @@ const quotePdf = (c: ClientRecord, ending: string): PdfContent => {
     fileName: pdfFileName("הצעת מחיר", c),
     info: [
       `לכבוד: ${c.name}`,
+      ...(c.contactName ? [`לידי: ${c.contactName}`] : []),
       `תאריך ההצעה: ${showDate(c.offerDate)}`,
+      ...(c.eventName ? [`אירוע: ${c.eventName}`] : []),
       ...(c.eventDate ? [`תאריך האירוע: ${showDate(c.eventDate)}`] : []),
+      ...(c.hours ? [`שעות: ${c.hours}`] : []),
     ],
     lines,
     body: fillTemplate(ending, c),
@@ -1085,7 +1141,7 @@ const readPdf = async (file: File): Promise<{ text: string; images: Blob[] }> =>
     lines.push(...rows.sort((a, b) => b.y - a.y).map((r) => joinPdfLine(r.items)));
     if (lines.join("").length < 30 && n <= 2) {
       // מסמך סרוק: אין בו טקסט, רק תמונה
-      const viewport = page.getViewport({ scale: 1.6 });
+      const viewport = page.getViewport({ scale: 2.4 });
       const canvas = document.createElement("canvas");
       canvas.width = viewport.width;
       canvas.height = viewport.height;
@@ -1171,7 +1227,7 @@ const readQuoteFile = async (file: File): Promise<{ text: string; images: Blob[]
   if (/\.pdf$/i.test(file.name)) return readPdf(file);
   if (/\.docx$/i.test(file.name)) return { text: await readDocx(file), images: [] };
   if (/\.doc$/i.test(file.name)) return { text: await readOldDoc(file), images: [] };
-  if (file.type.startsWith("image/")) return { text: "", images: [(await shrinkImage(file)).blob] };
+  if (file.type.startsWith("image/")) return { text: "", images: [file] };
   throw new Error("type");
 };
 
@@ -1224,7 +1280,117 @@ const BUSINESS_EVENT =
 const COMPANY_NAME = /בע["״'׳]{0,2}מ|חברת|עמות|עיריית|מועצה|מכללת|אוניברסיט|בית ספר/;
 const TOTAL_WORDS = /סה["״'׳]{0,2}כ|סך\s*ה?כו?ל|לתשלום|מחיר סופי|סכום סופי|מחיר כולל|^סכום(?!\s+של)|(?:לאחר|אחרי) ה?הנחה/;
 
-const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
+const EMAIL_PATTERN = /[\w.+-]+@[\w-]+(?:\.[\w-]+)+/g;
+const SERVICE_WORDS =
+  /^(?:צילום|צלם|צלמי|שידור|סטרימינג|לייב|מסך|מסכי|עריכ|אלבום|רחפן|מגנט|הגברה|תאורה|במאי|ניתוב|הקלט|עמדת|קליפ|סרטון|הדפס)/;
+
+// השירותים רשומים בטבלה, שורה לכל שירות. בלי טבלה לוקחים שורות קצרות שמתחילות בשם של שירות
+const findServices = (lines: string[]) => {
+  const clean = (label: string) =>
+    label
+      .replace(/\*\s*\d+|\d+\s*\*/g, " ")
+      .replace(/^[\s*•·+.:–-]+|[\s*:,.–-]+$/g, "")
+      .replace(/\s+/g, " ");
+  const found: string[] = [];
+  const head = lines.findIndex((l) => /^ה?שירות(?:ים)?(?:\s{2,}|$)/.test(l) || (/שירות/.test(l) && /עלות|תעריף/.test(l)));
+  if (head >= 0)
+    for (const l of lines.slice(head + 1, head + 20)) {
+      if (TOTAL_WORDS.test(l) || /^(?:הערות|הנחה|מע["״'׳]{0,2}מ|ט\.ל\.ח)/.test(l)) break;
+      const cells = l.split(/\s{2,}/);
+      const label = clean(cells[0]);
+      if (!/[א-ת]{2}/.test(label) || /^(?:עד|יומי|תעריף|עלות)(?:\s|$)/.test(label)) continue;
+      if (cells.length === 1 && found.length > 0 && label.length < 20 && !SERVICE_WORDS.test(label))
+        found[found.length - 1] += ` ${label}`;
+      else found.push(label);
+    }
+  if (found.length === 0)
+    for (const l of lines) {
+      const label = clean(l.split(/\s{2,}|[:₪]|\s[–-]\s/)[0]).replace(/\s+[\d,]+$/, "");
+      if (SERVICE_WORDS.test(label) && label.length <= 32 && !/[.]/.test(label)) found.push(label);
+    }
+  return [...new Set(found)].slice(0, 8).join(", ");
+};
+
+const findHours = (lines: string[]) => {
+  const useful = lines.filter((l) => !/נוספת|נוספות|ימי עסקים|תוך|לפני/.test(l));
+  const amounts = useful.flatMap((l) => Array.from(l.matchAll(/(עד\s*)?(?<![\d:])(\d{1,2}(?:\.\d)?)\s*שעות/g)));
+  const most = amounts.sort((a, b) => Number(b[2]) - Number(a[2]))[0];
+  const range = useful.join("\n").match(/(\d{1,2}:\d{2})\s*(?:[-–]|עד)\s*(\d{1,2}:\d{2})/);
+  const label = useful.map((l) => l.match(/(?:^|\s)ה?שעות\s*:\s*(.+)/)?.[1]).find(Boolean);
+  const daily = useful.some((l) => /\s{2,}יומי/.test(l)) ? "יומי" : "";
+  const amount = most ? `${most[1] ? "עד " : ""}${most[2]} שעות` : daily;
+  const time = range ? `${range[1]}–${range[2]}` : (label ?? "").replace(/[\s.]+$/, "").slice(0, 30);
+  return [amount, time].filter(Boolean).join(", ");
+};
+
+const findTerms = (lines: string[]) => {
+  for (const l of lines) {
+    const current = l.match(/שוטף(?:[\s+.]*(30|45|60|75|90|120)(?!\d))?/);
+    if (current) return current[1] ? `שוטף +${current[1]}` : "שוטף";
+    const plus = l.match(/(?<!\d)(\d{2,3})\s*\+\s*שוטף/);
+    if (plus) return `שוטף +${plus[1]}`;
+  }
+  const line = lines.map((l) => l.match(/תנאי ה?תשלום\s*:\s*(.{3,})/)?.[1]).find(Boolean);
+  return (line ?? "").replace(/[\s.]+$/, "").slice(0, 60);
+};
+
+const findContact = (lines: string[], ownPhones: Set<string>, customer: string) => {
+  const clean = (value: string) =>
+    value
+      .replace(EMAIL_PATTERN, " ")
+      .replace(/(?:מס['׳.]?\s*)?(?:טלפון|פלאפון|נייד|טל['׳.]?|איש ה?קשר|אשת ה?קשר|לידי|מייל|אימייל|דוא["״]ל)(?![א-ת])/g, " ")
+      .replace(/[^א-תa-zA-Z'׳"״\s-]/g, " ")
+      .replace(/\s+/g, " ")
+      .replace(/^[\s-]+|[\s-]+$/g, "")
+      .slice(0, 40);
+  const people: string[] = [];
+  let phone = "";
+  for (const l of lines) {
+    let from = 0;
+    for (const m of l.matchAll(PHONE_PATTERN)) {
+      const number = normalizePhone(m[0]);
+      const person = clean(l.slice(from, m.index));
+      from = m.index + m[0].length;
+      if (ownPhones.has(number)) continue;
+      if (!phone) {
+        phone = number;
+        if (person) people.push(person);
+      } else if (number !== phone && person && people.length < 3) people.push(`${person} ${showPhone(number)}`);
+    }
+  }
+  // "לידי" נספר רק בראש המסמך. בהמשך הוא חלק מהנוסח הקבוע
+  const label = /(?:איש|אשת) ה?קשר\s*[:–-]|(?:^|,\s*|\s{2,})לידי(?=[\s:])/;
+  const line = lines.slice(0, 16).find((l) => label.test(l)) ?? "";
+  const named = clean(
+    line
+      .slice(line.match(label)?.index)
+      .replace(PHONE_PATTERN, " ")
+      .split(/\s{2,}/)[0],
+  );
+  if (named && named.split(" ").length <= 4 && !people.some((p) => p.includes(named))) people.unshift(named);
+  const contactName = people.join(", ");
+  return { phone, contactName: contactName === customer ? "" : contactName };
+};
+
+// שם האירוע, כדי להבדיל בין כמה אירועים של אותה חברה
+const findEventName = (lines: string[]) => {
+  for (const pattern of [
+    /שם ה?אירוע\s*:\s*(.+)/,
+    /(?:הנדון|נושא)\s*:\s*(.+)/,
+    /לשירותי? ?(?:ה?צילום)?\s*:\s*(.+)/,
+    /הצעת מחיר ל(?:צילום )?(.+)/,
+  ]) {
+    const hit = lines.map((l) => l.match(pattern)?.[1]).find(Boolean);
+    const name = (hit ?? "")
+      .split(/\s{2,}/)[0]
+      .replace(/[\s.:,–-]+$/, "")
+      .trim();
+    if (name.length > 1) return name.slice(0, 60);
+  }
+  return "";
+};
+
+const parseQuote = (text: string, fileName: string, ownPhones: Set<string>, ownEmails: Set<string>) => {
   const lines = text
     .split("\n")
     .map((l) => l.replace(/[\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "").trim())
@@ -1287,7 +1453,9 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const fileDate = findDates(fileName)[0] ?? "";
   if (!eventDate && fileDate !== offerDate) eventDate = fileDate;
 
-  const phone = (all.match(PHONE_PATTERN) ?? []).map(normalizePhone).find((p) => !ownPhones.has(p)) ?? "";
+  const { phone, contactName } = findContact(lines, ownPhones, name);
+  const email = (all.match(EMAIL_PATTERN) ?? []).find((e) => !ownEmails.has(e.toLowerCase())) ?? "";
+  const services = findServices(lines);
 
   const candidates = lines.flatMap((l, i) => {
     let amounts = findAmounts(l);
@@ -1297,6 +1465,7 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     const money = HAS_CURRENCY.test(l);
     const afterDiscount = /(?:לאחר|אחרי) ה?הנחה/.test(l);
     if (!isTotal && !money && !/מחיר|עלות/.test(l)) return [];
+    if (!isTotal && /נוספת|נוספות|ביטול/.test(l)) return []; // מחיר לשעה נוספת אינו מחיר ההצעה
     const rank =
       (isTotal ? 4 : 0) +
       (VAT_INCLUDED.test(l) ? 2 : 0) +
@@ -1317,15 +1486,22 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
   const isBusiness = isCompany || (!isPrivateEvent && (isBusinessEvent || (vatExcluded && !vatIncluded)));
   const typeUnknown = !isCompany && !isPrivateEvent && !isBusinessEvent;
 
-  const photographers = (kind: string) => Number(all.match(new RegExp(`(\\d{1,2})\\s*צלמ[יםות]*\\s*${kind}`))?.[1] ?? 1) || 1;
+  const crew = (kind: string) => {
+    const each = lines.map((l) => Number(l.match(new RegExp(`^\\D{0,3}(\\d{1,2})\\s*צלמ[יםות]*\\s*${kind}`))?.[1] ?? 0));
+    const sum = each.reduce((a, b) => a + b, 0);
+    if (sum > 0) return sum;
+    const inText = all.match(new RegExp(`(\\d{1,2})\\s*צלמ[יםות]*\\s*${kind}`))?.[1];
+    const inRow = all.match(new RegExp(`${kind}[^\\n\\d]{0,8}(?:\\*\\s*(\\d)|(\\d)\\s*\\*)`));
+    return Number(inText ?? inRow?.[1] ?? inRow?.[2] ?? 0) || (new RegExp(kind).test(services) ? 1 : 0);
+  };
   const pick = (pattern: RegExp, kind: string, except?: RegExp) => {
     const fits = (l: string) => pattern.test(l) && !except?.test(l) && !TOTAL_WORDS.test(l);
     const price =
       candidates.find((c) => fits(c.line))?.amount ??
       Math.max(0, ...findAmounts(lines.find((l) => fits(l) && findAmounts(l).length > 0) ?? ""));
-    return price > 0 ? { price, count: kind ? photographers(kind) : 1 } : null;
+    return price > 0 ? { price, count: (kind && crew(kind)) || 1 } : null;
   };
-  const stills = pick(/סטילס|stills/i, "סטילס");
+  const stills = pick(/סטיל|stills/i, "סטיל");
   const video = pick(/ויד[יא]+ו|video/i, "ויד");
   const editing = pick(/עריכה|עריכת/, "", /ויד[יא]+ו|סטילס/);
   const album = pick(/אלבו/, "");
@@ -1355,6 +1531,14 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     offerDate,
     eventDate,
     fixedTotal,
+    contactName,
+    email,
+    eventName: findEventName(lines),
+    services,
+    hours: findHours(lines),
+    creditTerms: findTerms(lines),
+    stillPhotographers: crew("סטיל"),
+    videoPhotographers: crew("ויד"),
     depositAmount: deposit ? Math.max(...findAmounts(deposit)) : 0,
     importedText: all.slice(0, 2500),
   };
@@ -1365,9 +1549,9 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>) => {
     // בהצעה לעסק המחירים באפליקציה הם לפני מע״מ
     const factor = isBusiness && !excluded ? 1 / (1 + vatRate) : 1;
     const each = (x: { price: number; count: number } | null) => (x ? Math.round((x.price * factor * 100) / x.count) / 100 : 0);
-    parsed.stillPhotographers = stills?.count ?? 0;
+    if (stills) parsed.stillPhotographers = stills.count;
     parsed.stillPrice = each(stills);
-    parsed.videoPhotographers = video?.count ?? 0;
+    if (video) parsed.videoPhotographers = video.count;
     parsed.videoPrice = each(video);
     parsed.editingPrice = each(editing);
     parsed.extrasPrice = each(album);
@@ -1408,27 +1592,60 @@ const readImportFiles = async (
   businesses: Business[],
   onProgress: (done: number) => void,
 ): Promise<ImportItem[]> => {
-  const read: { file: File; text: string; images: Blob[]; note: string }[] = [];
+  const read: { file: File; text: string; images: Blob[]; note: string; fromImage?: boolean }[] = [];
   for (const file of files) {
     try {
       const { text, images } = await readQuoteFile(file);
-      const empty = text.replace(/\s/g, "").length < 30;
-      read.push({ file, text, images, note: empty ? "קובץ סרוק או תמונה, אין בו טקסט לקריאה" : "" });
+      const isEmpty = (t: string) => t.replace(/\s/g, "").length < 30;
+      if (!isEmpty(text)) read.push({ file, text, images, note: "" });
+      else {
+        // תמונה או קובץ סרוק: קוראים את הטקסט מתוך התמונה עצמה
+        const seen = images.length ? await readImages(images, joinPdfLine).catch(() => null) : "";
+        const note =
+          seen === null
+            ? "לא הצלחנו לקרוא את התמונה. צריך אינטרנט בפעם הראשונה"
+            : isEmpty(seen)
+              ? "לא נמצא טקסט ברור בתמונה. ממלאים ביד"
+              : "";
+        read.push({ file, text: seen ?? "", images, note, fromImage: !note });
+      }
     } catch (err) {
       const offline = (err as Error).message === "offline";
       read.push({ file, text: "", images: [], note: offline ? "צריך חיבור לאינטרנט כדי לקרוא PDF" : "לא ניתן לקרוא את הקובץ" });
     }
     onProgress(read.length);
   }
-  // טלפון שחוזר בכמה הצעות הוא של העסק עצמו ולא של לקוח
-  const seen = new Map<string, number>();
-  for (const { text } of read)
-    for (const p of new Set((text.match(PHONE_PATTERN) ?? []).map(normalizePhone))) seen.set(p, (seen.get(p) ?? 0) + 1);
-  const ownPhones = new Set(businesses.map((b) => normalizePhone(b.phone)).filter(Boolean));
-  for (const [p, count] of seen) if (count >= 3 && count > read.length / 2) ownPhones.add(p);
+  await closeReaders();
+  // טלפון או מייל שחוזר אצל כמה לקוחות שונים הוא של העסק עצמו
+  const ownOf = (pattern: RegExp, normal: (value: string) => string, known: string[]) => {
+    const seen = new Map<string, { files: number; customers: Set<string> }>();
+    for (const { file, text } of read) {
+      const customer = text.match(/לכבוד.*/)?.[0].replace(/\s+/g, " ") ?? file.name;
+      for (const value of new Set((text.match(pattern) ?? []).map(normal))) {
+        const entry = seen.get(value) ?? { files: 0, customers: new Set<string>() };
+        entry.files++;
+        entry.customers.add(customer);
+        seen.set(value, entry);
+      }
+    }
+    const own = new Set(known.filter(Boolean));
+    for (const [value, { files, customers }] of seen)
+      if (files >= 3 && files > read.length / 2 && customers.size >= 2) own.add(value);
+    return own;
+  };
+  const ownPhones = ownOf(
+    PHONE_PATTERN,
+    normalizePhone,
+    businesses.map((b) => normalizePhone(b.phone)),
+  );
+  const ownEmails = ownOf(
+    EMAIL_PATTERN,
+    (e) => e.toLowerCase(),
+    businesses.map((b) => b.email.trim().toLowerCase()),
+  );
 
-  return read.map(({ file, text, images, note }) => {
-    const { parsed, totals, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones);
+  return read.map(({ file, text, images, note, fromImage }) => {
+    const { parsed, totals, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones, ownEmails);
     const client: ClientRecord = {
       ...emptyClient(),
       stillPhotographers: 0,
@@ -1448,7 +1665,13 @@ const readImportFiles = async (
         note ||
         (blankForm
           ? warning
-          : [describeGaps(client) || (nameFromFile && "השם נלקח משם הקובץ"), warning].filter(Boolean).join(". ")),
+          : [
+              describeGaps(client) || (nameFromFile && "השם נלקח משם הקובץ"),
+              warning,
+              fromImage && "נקרא מתוך תמונה. כדאי לעבור על המספרים",
+            ]
+              .filter(Boolean)
+              .join(". ")),
       duplicate,
       totals,
     };
@@ -1618,13 +1841,13 @@ function NumberField(props: { label: string; value: number; onChange: (n: number
   );
 }
 
-function Row({ label, value, strong }: { label: string; value: string; strong?: boolean }) {
+function Row({ label, value, strong, wrap }: { label: string; value: string; strong?: boolean; wrap?: boolean }) {
   return (
     <div
       className={`flex justify-between items-baseline gap-3 ${strong ? "font-bold text-lg text-[#22103F]" : "text-[15px] text-[#4B3E63]"}`}
     >
-      <span className="min-w-0">{label}</span>
-      <span className="whitespace-nowrap tabular-nums">{value}</span>
+      <span className={wrap ? "shrink-0" : "min-w-0"}>{label}</span>
+      <span className={wrap ? "text-left break-words min-w-0" : "whitespace-nowrap tabular-nums"}>{value}</span>
     </div>
   );
 }
@@ -1882,7 +2105,9 @@ function HelpButton({ topic, light }: { topic: HelpTopic | "all"; light?: boolea
   );
 }
 
-function TermsPicker({ value, onChange }: { value: CreditTerms; onChange: (value: CreditTerms) => void }) {
+function TermsPicker({ value, onChange }: { value: string; onChange: (value: string) => void }) {
+  // מה שמקלידים נשמר בנפרד, כדי ש"שוטף" באמצע "שוטף +45" לא ירוקן את השדה
+  const [other, setOther] = useState(["שוטף", "שוטף +30", "שוטף +60"].includes(value) ? "" : value);
   return (
     <div role="group" aria-label="תנאי תשלום" className="space-y-1">
       <p className="text-sm text-[#62557A]">תנאי תשלום</p>
@@ -1892,13 +2117,26 @@ function TermsPicker({ value, onChange }: { value: CreditTerms; onChange: (value
             key={terms}
             type="button"
             aria-pressed={value === terms}
-            onClick={() => onChange(value === terms ? "" : terms)}
+            onClick={() => {
+              setOther("");
+              onChange(value === terms ? "" : terms);
+            }}
             className={`${choiceBtn(value === terms)} px-1`}
           >
             {terms}
           </button>
         ))}
       </div>
+      <input
+        value={other}
+        onChange={(e) => {
+          setOther(e.target.value);
+          onChange(e.target.value);
+        }}
+        placeholder="תנאי אחר, למשל שוטף +45"
+        aria-label="תנאי תשלום אחר"
+        className={fieldClass}
+      />
     </div>
   );
 }
@@ -2234,9 +2472,9 @@ function ClientForm(props: {
         {(draft.fixedTotal > 0 || draft.sourceFile) && (
           <div className="bg-[#FFF3C4] rounded-xl p-3">
             <NumberField
-              label="מחיר סופי מהקובץ הישן, כולל מע״מ. כל עוד הוא מלא, הוא קובע ולא הפירוט"
-              value={draft.fixedTotal}
-              onChange={(n) => set({ fixedTotal: n })}
+              label={`מחיר סופי מהקובץ הישן, ${quotedLabel(draft)}. כל עוד הוא מלא, הוא קובע ולא הפירוט`}
+              value={draft.fixedTotal > 0 ? getQuotedPrice(draft) : 0}
+              onChange={(n) => set({ fixedTotal: fromQuotedPrice(draft, n) })}
             />
           </div>
         )}
@@ -2283,6 +2521,7 @@ function ClientForm(props: {
               className={fieldClass}
             />
           </Field>
+          <DetailFields client={draft} onChange={set} />
           <NumberField
             label="מספר צלמי סטילס"
             value={draft.stillPhotographers}
@@ -2567,6 +2806,29 @@ function ProgressSteps({ client: c, summary: s }: { client: ClientRecord; summar
   );
 }
 
+// הפרטים שמזהים אירוע. אותם שדות בייבוא ובעריכה
+function DetailFields({ client: c, onChange }: { client: ClientRecord; onChange: (patch: Partial<ClientRecord>) => void }) {
+  const text = (key: "eventName" | "contactName" | "email" | "services" | "hours", label: string) => (
+    <Field label={label}>
+      <input
+        value={c[key]}
+        type={key === "email" ? "email" : "text"}
+        onChange={(e) => onChange({ [key]: e.target.value })}
+        className={fieldClass}
+      />
+    </Field>
+  );
+  return (
+    <>
+      <div className="col-span-2">{text("eventName", "שם האירוע")}</div>
+      {c.sourceFile && <div className="col-span-2">{text("services", "שירותים")}</div>}
+      {text("contactName", "איש קשר")}
+      {text("email", "מייל")}
+      <div className="col-span-2">{text("hours", "כמות שעות")}</div>
+    </>
+  );
+}
+
 type TypeView = "הכל" | ClientType;
 
 // הפרדה בין פרטיים לעסקיים, עם מספר ההצעות בכל צד
@@ -2636,6 +2898,17 @@ function ImportReview({
         // החלפה בין פרטי לעסקי מעדכנת את המחיר, אלא אם כבר תוקן ביד
         if (patch.clientType && x.totals && x.client.fixedTotal === x.totals[x.client.clientType])
           client.fixedTotal = x.totals[patch.clientType];
+        // תאריך אחר יכול לשנות את שיעור המע״מ. המחיר לפני מע״מ נשאר
+        if (
+          !patch.clientType &&
+          patch.fixedTotal === undefined &&
+          vatRateOf(client) !== vatRateOf(x.client) &&
+          x.client.fixedTotal > 0
+        ) {
+          client.fixedTotal = fromQuotedPrice(client, getQuotedPrice(x.client));
+          if (x.totals && x.client.fixedTotal === x.totals[x.client.clientType])
+            return { ...x, client, totals: { ...x.totals, [client.clientType]: client.fixedTotal }, note: describeGaps(client) };
+        }
         return { ...x, client, note: patch.result === undefined ? describeGaps(client) : x.note };
       }),
     );
@@ -2748,7 +3021,11 @@ function ImportReview({
                   </button>
                 ))}
               </div>
-              <NumberField label="מחיר סופי כולל מע״מ (₪)" value={c.fixedTotal} onChange={(n) => edit(c.id, { fixedTotal: n })} />
+              <NumberField
+                label={`מחיר סופי ${quotedLabel(c)} (₪)`}
+                value={c.fixedTotal > 0 ? getQuotedPrice(c) : 0}
+                onChange={(n) => edit(c.id, { fixedTotal: fromQuotedPrice(c, n) })}
+              />
               <Field label="תאריך ההצעה">
                 <input
                   type="date"
@@ -2765,6 +3042,35 @@ function ImportReview({
                   className={fieldClass}
                 />
               </Field>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              <DetailFields client={c} onChange={(patch) => edit(c.id, patch)} />
+              <Field label="טלפון">
+                <input
+                  type="tel"
+                  dir="ltr"
+                  value={showPhone(c.phone)}
+                  onChange={(e) => edit(c.id, { phone: normalizePhone(e.target.value) })}
+                  className={fieldClass}
+                />
+              </Field>
+              <Field label="תנאי תשלום">
+                <input
+                  value={c.creditTerms}
+                  onChange={(e) => edit(c.id, { creditTerms: e.target.value })}
+                  className={fieldClass}
+                />
+              </Field>
+              <NumberField
+                label="מספר צלמי סטילס"
+                value={c.stillPhotographers}
+                onChange={(n) => edit(c.id, { stillPhotographers: n })}
+              />
+              <NumberField
+                label="מספר צלמי וידאו"
+                value={c.videoPhotographers}
+                onChange={(n) => edit(c.id, { videoPhotographers: n })}
+              />
             </div>
             <div className="grid grid-cols-3 gap-2">
               {RESULT_OPTIONS.map(([value, label]) => (
@@ -2829,14 +3135,14 @@ function HistoryBox({
           <p className="text-[15px] text-[#62557A]">
             {history.length === 1
               ? "זו ההצעה היחידה ללקוח הזה."
-              : `${history.length} הצעות, ${closed.length === 0 ? "אף אחת לא נסגרה" : `${closed.length === 1 ? "אחת נסגרה" : `${closed.length} נסגרו`}, בסך ${money(closed.reduce((sum, c) => sum + getTotal(c), 0))}`}`}
+              : `${history.length} הצעות, ${closed.length === 0 ? "אף אחת לא נסגרה" : `${closed.length === 1 ? "אחת נסגרה" : `${closed.length} נסגרו`}, בסך ${money(closed.reduce((sum, c) => sum + getTotal(c), 0))} כולל מע״מ`}`}
           </p>
         </div>
         <button type="button" onClick={onNewQuote} className={softBtn}>
           + הצעה חדשה ללקוח
         </button>
       </div>
-      {history.length > 1 && (
+      {history.length > 0 && (
         <ul className="divide-y divide-[#E9E4F1]">
           {history.slice(0, limit).map((c) => {
             const s = summarize(c, today);
@@ -2852,11 +3158,27 @@ function HistoryBox({
                   <span className="min-w-0">
                     <span className="block font-semibold">
                       {showDate(dealDate(c))}
+                      {c.eventName && ` • ${c.eventName}`}
                       {current && " (מוצגת עכשיו)"}
                     </span>
+                    {[
+                      servicesText(c),
+                      contactText(c),
+                      [crewText(c) && `צלמים: ${crewText(c)}`, c.hours].filter(Boolean).join(" • "),
+                      c.creditTerms && `תנאי תשלום: ${c.creditTerms}`,
+                    ]
+                      .filter(Boolean)
+                      .map((detail, i) => (
+                        <span key={i} className="block text-sm text-[#4B3E63] break-words">
+                          {detail}
+                        </span>
+                      ))}
                     <span className={`block text-sm ${toneText[s.status.tone]}`}>{s.status.text}</span>
                   </span>
-                  <strong className="tabular-nums">{money(s.total)}</strong>
+                  <span className="text-left shrink-0">
+                    <strong className="block tabular-nums">{money(getQuotedPrice(c))}</strong>
+                    <span className="block text-[13px] text-[#62557A]">{quotedLabel(c)}</span>
+                  </span>
                 </button>
               </li>
             );
@@ -2965,7 +3287,7 @@ function PaymentsBox({
               <Field label="מס׳ הזמנת רכש">
                 <input value={c.poNumber} onChange={(e) => onUpdate({ poNumber: e.target.value })} className={fieldClass} />
               </Field>
-              <Field label="תאריך חשבונית">
+              <Field label="תאריך שליחת החשבונית">
                 <input
                   type="date"
                   value={c.invoiceDate}
@@ -3209,7 +3531,9 @@ const buildQuote = (c: ClientRecord, ending: string) => {
   const stills = c.stillPhotographers * c.stillPrice;
   const video = c.videoPhotographers * c.videoPrice;
   const lines = [`היי ${c.name}, להלן הצעת המחיר עבורכם:`];
+  if (c.eventName) lines.push(`• אירוע: ${c.eventName}`);
   if (c.eventDate) lines.push(`• תאריך האירוע: ${showDate(c.eventDate)}`);
+  if (c.hours) lines.push(`• שעות: ${c.hours}`);
   if (stills > 0) lines.push(`• סטילס (צלמים: ${c.stillPhotographers}): ${money(stills)}`);
   if (video > 0) lines.push(`• וידאו (צלמים: ${c.videoPhotographers}): ${money(video)}`);
   if (c.editingPrice > 0) lines.push(`• עריכה: ${money(c.editingPrice)}`);
@@ -3308,6 +3632,12 @@ function ClientScreen({
               />
             </div>
           </div>
+          {c.eventName && <Row wrap label="אירוע" value={c.eventName} />}
+          {c.services && <Row wrap label="שירותים" value={c.services} />}
+          {(c.contactName || c.email) && <Row wrap label="איש קשר" value={contactText(c)} />}
+          {c.sourceFile && crewText(c) && c.stillPrice + c.videoPrice === 0 && <Row wrap label="צלמים" value={crewText(c)} />}
+          {c.hours && <Row wrap label="שעות" value={c.hours} />}
+          {c.clientType === "פרטי" && c.creditTerms && <Row wrap label="תנאי תשלום" value={c.creditTerms} />}
           {c.stillPhotographers * c.stillPrice > 0 && (
             <Row label={`סטילס (צלמים: ${c.stillPhotographers})`} value={money(c.stillPhotographers * c.stillPrice)} />
           )}
@@ -3727,6 +4057,8 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         phone: c.phone,
         clientType: c.clientType,
         creditTerms: c.creditTerms,
+        contactName: c.contactName,
+        email: c.email,
         stillPhotographers: c.stillPhotographers,
         stillPrice: c.stillPrice,
         videoPhotographers: c.videoPhotographers,
