@@ -19,6 +19,8 @@ interface Payment {
   amount: number;
 }
 
+type CreditTerms = "" | "שוטף" | "שוטף +30" | "שוטף +60"; // ריק = לא נבחר
+
 interface ClientRecord {
   id: string;
   name: string;
@@ -36,6 +38,7 @@ interface ClientRecord {
   discountPercent: number;
   contractSigned: boolean;
   poNumber: string;
+  creditTerms: CreditTerms;
   depositAmount: number;
   payments: Payment[];
   invoiceDate: string;
@@ -147,6 +150,11 @@ const addDays = (iso: string, days: number) => {
   return toIso(new Date(y, m - 1, d + days));
 };
 
+const endOfMonth = (iso: string) => {
+  const [y, m] = iso.split("-").map(Number);
+  return toIso(new Date(y, m, 0));
+};
+
 const addMonths = (iso: string, months: number) => {
   const [y, m, d] = iso.split("-").map(Number);
   const lastDay = new Date(y, m + months, 0).getDate();
@@ -195,7 +203,12 @@ const isClosedDeal = (c: ClientRecord) =>
 
 const getDueDate = (c: ClientRecord) => {
   if (c.dueDate) return c.dueDate;
-  if (c.clientType === "עסקי") return c.invoiceDate ? addDays(c.invoiceDate, BUSINESS_CREDIT_DAYS) : "";
+  if (c.clientType === "עסקי") {
+    if (!c.invoiceDate) return "";
+    // שוטף: סוף החודש של החשבונית, ועוד הימים שסוכמו
+    if (c.creditTerms) return addDays(endOfMonth(c.invoiceDate), Number(c.creditTerms.match(/\d+/)?.[0] ?? 0));
+    return addDays(c.invoiceDate, BUSINESS_CREDIT_DAYS);
+  }
   return c.eventDate ? addDays(c.eventDate, 1) : "";
 };
 
@@ -221,6 +234,7 @@ const getStatus = (c: ClientRecord): { text: string; tone: Tone } => {
 };
 
 const getPaymentTerms = (c: ClientRecord) => {
+  if (c.clientType === "עסקי" && c.creditTerms) return c.creditTerms;
   if (c.clientType === "עסקי") return "תשלום לאחר הפקת חשבונית, בכפוף להזמנת רכש או חתימה";
   return c.depositAmount > 0
     ? `מקדמה ${money(c.depositAmount)} במועד החתימה, והיתרה יום לאחר האירוע`
@@ -252,6 +266,7 @@ const emptyClient = (): ClientRecord => ({
   discountPercent: 0,
   contractSigned: false,
   poNumber: "",
+  creditTerms: "",
   depositAmount: 0,
   payments: [],
   invoiceDate: "",
@@ -1867,6 +1882,27 @@ function HelpButton({ topic, light }: { topic: HelpTopic | "all"; light?: boolea
   );
 }
 
+function TermsPicker({ value, onChange }: { value: CreditTerms; onChange: (value: CreditTerms) => void }) {
+  return (
+    <div role="group" aria-label="תנאי תשלום" className="space-y-1">
+      <p className="text-sm text-[#62557A]">תנאי תשלום</p>
+      <div className="grid grid-cols-3 gap-2">
+        {(["שוטף", "שוטף +30", "שוטף +60"] as const).map((terms) => (
+          <button
+            key={terms}
+            type="button"
+            aria-pressed={value === terms}
+            onClick={() => onChange(value === terms ? "" : terms)}
+            className={`${choiceBtn(value === terms)} px-1`}
+          >
+            {terms}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function TitleWithHelp({ topic, children }: { topic: HelpTopic; children: React.ReactNode }) {
   return (
     <div className="flex items-center gap-1">
@@ -2265,6 +2301,11 @@ function ClientForm(props: {
             <input value={draft.extrasNote} onChange={(e) => set({ extrasNote: e.target.value })} className={fieldClass} />
           </Field>
           <NumberField label="מחיר תוספות (₪)" value={draft.extrasPrice} onChange={(n) => set({ extrasPrice: n })} />
+          {draft.clientType === "עסקי" && (
+            <div className="col-span-2">
+              <TermsPicker value={draft.creditTerms} onChange={(creditTerms) => set({ creditTerms })} />
+            </div>
+          )}
           {draft.clientType === "פרטי" && (
             <NumberField label="מקדמה שסוכמה (₪)" value={draft.depositAmount} onChange={(n) => set({ depositAmount: n })} />
           )}
@@ -3249,7 +3290,24 @@ function ClientScreen({
 
       <main className="max-w-5xl mx-auto px-4 py-5 grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
         <section className={cardClass}>
-          <TitleWithHelp topic="quote">הצעת המחיר</TitleWithHelp>
+          <div className="flex flex-wrap items-center justify-between gap-x-2">
+            <TitleWithHelp topic="quote">הצעת המחיר</TitleWithHelp>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={onEdit}
+                aria-label="עריכת ההצעה"
+                className={`${button} text-[#2A1052] hover:bg-[#ECE7F5]`}
+              >
+                ערוך
+              </button>
+              <ConfirmButton
+                label="מחק"
+                confirmLabel={getPaid(c) > 0 ? "למחוק גם את התשלומים?" : "למחוק את ההצעה?"}
+                onConfirm={onDelete}
+              />
+            </div>
+          </div>
           {c.stillPhotographers * c.stillPrice > 0 && (
             <Row label={`סטילס (צלמים: ${c.stillPhotographers})`} value={money(c.stillPhotographers * c.stillPrice)} />
           )}
@@ -3269,6 +3327,7 @@ function ClientScreen({
           <div className="border-t border-[#E9E4F1] pt-3">
             <Row strong label="סה״כ כולל מע״מ" value={money(s.total)} />
           </div>
+          {c.clientType === "עסקי" && <TermsPicker value={c.creditTerms} onChange={(creditTerms) => onUpdate({ creditTerms })} />}
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
@@ -3321,9 +3380,6 @@ function ClientScreen({
             <HardDiskBox client={c} onUpdate={onUpdate} onSend={onSend} />
           </>
         )}
-        <div className="md:col-span-2 text-center">
-          <ConfirmButton label="מחק לקוח" confirmLabel="למחוק את הלקוח וכל התשלומים?" onConfirm={onDelete} />
-        </div>
       </main>
     </>
   );
@@ -3670,6 +3726,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         name: c.name,
         phone: c.phone,
         clientType: c.clientType,
+        creditTerms: c.creditTerms,
         stillPhotographers: c.stillPhotographers,
         stillPrice: c.stillPrice,
         videoPhotographers: c.videoPhotographers,
@@ -4054,6 +4111,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
               deleteFile(openedClient.fileId);
               setOpenId(null);
               setData((prev) => ({ ...prev, clients: prev.clients.filter((x) => x.id !== openedClient.id) }));
+              showToast("ההצעה נמחקה");
             }}
             onOpenFile={() => openStoredFile(openedClient.fileId, openedClient.sourceFile)}
             showToast={showToast}

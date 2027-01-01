@@ -1,7 +1,14 @@
 // בכל שינוי: להעלות את APP_VERSION, להוסיף רשומה בראש CHANGELOG, ובועה ב-TIPS אם יש כפתור חדש
-export const APP_VERSION = "1.5";
+export const APP_VERSION = "1.6";
 
 export const CHANGELOG: { version: string; items: string[] }[] = [
+  {
+    version: "1.6",
+    items: [
+      "כפתורי ״ערוך״ ו״מחק״ ליד הכותרת של הצעת המחיר, במסך הלקוח",
+      "ללקוח עסקי בוחרים תנאי תשלום: שוטף, שוטף +30 או שוטף +60. הם מופיעים בהצעה ובחוזה",
+    ],
+  },
   {
     version: "1.5",
     items: [
