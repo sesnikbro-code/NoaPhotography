@@ -42,9 +42,35 @@ const openPage = async (req) => {
 };
 const savedFirst = async (req, cache) => (await caches.match(req)) || keep(cache, req, await fetch(req));
 
+// "שיתוף" של קובץ מוואטסאפ לאפליקציה. הקובץ נשמר בטלפון, והאפליקציה נפתחת ומכניסה אותו (App.tsx, SHARED)
+const saveShared = (files) =>
+  new Promise((resolve, reject) => {
+    const open = indexedDB.open("bizmanage-files", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("files");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const tx = open.result.transaction("files", "readwrite");
+      files.forEach((file, i) => tx.objectStore("files").put(file, `shared-${Date.now()}-${i}`));
+      tx.oncomplete = () => resolve(open.result.close());
+      tx.onabort = tx.onerror = () => reject(tx.error);
+    };
+  });
+const receiveShared = async (req) => {
+  let state = "1";
+  try {
+    const files = (await req.formData()).getAll("files").filter((f) => f instanceof File && f.size > 0);
+    if (files.length === 0) throw new Error("empty");
+    await saveShared(files);
+  } catch {
+    state = "failed";
+  }
+  return Response.redirect(`${self.registration.scope}?shared=${state}`, 303);
+};
+
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   const url = new URL(req.url);
+  if (req.method === "POST" && url.href === `${self.registration.scope}share-target`) return e.respondWith(receiveShared(req));
   if (req.method !== "GET" || url.pathname.endsWith("/version.json")) return;
   if (url.origin === location.origin) {
     if (!url.href.startsWith(self.registration.scope)) return;

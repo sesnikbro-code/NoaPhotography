@@ -1,8 +1,10 @@
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { closeReaders, readImages } from "./ocr";
+import { mapCustomers, nameKey, placeKey, surnameOf, type CustomerMap, type Relation, type Suggestion } from "./customers";
+import { zipEntries } from "./zip";
 import { AGENCY, drawQuote, type QuoteDesign } from "./quoteDesign";
 import { APP_VERSION, CHANGELOG, TIPS, type TipKey } from "./news";
-import { HELP, type HelpTopic } from "./help";
+import { HELP, INTRO, type HelpTopic, type IntroKey } from "./help";
 
 /* ---------- סוגי נתונים ---------- */
 
@@ -23,7 +25,18 @@ interface Payment {
 
 type ServiceKey = "stills" | "video" | "live" | "editing" | "event";
 
-interface ClientRecord {
+// קובץ שלא נראה כמו הצעת מחיר. לא נכנס ללקוחות, ומחכה להחלטה
+interface UnknownFile {
+  id: string;
+  fileId: string; // ריק: סוג קובץ שלא נקרא, ולכן לא נשמר
+  name: string;
+  folder: string;
+  size: number;
+  reason: string;
+  guess: { name?: string; phone?: string; email?: string; eventDate?: string; location?: string; fixedTotal?: number };
+}
+
+export interface ClientRecord {
   id: string;
   name: string;
   clientType: ClientType;
@@ -75,6 +88,10 @@ interface ClientRecord {
   result: "" | "archived" | "lost"; // archived: עסקה ישנה שנסגרה ושולמה. lost: הצעה שלא נסגרה
   fixedTotal: number; // מחיר סופי כולל מע״מ מתוך קובץ ישן. 0 = מחושב מהפירוט
   importedText: string;
+  folder: string; // התיקייה שבה הקובץ היה בתוך ה-ZIP
+  fileSize: number; // לזיהוי קובץ שכבר הועלה
+  textStored: boolean; // הטקסט של הקובץ נשמר בנפרד, כדי שאלפי הצעות לא ימלאו את זיכרון הנתונים
+  importNote: string; // מה כדאי לבדוק בהצעה שנכנסה לבד
 }
 
 interface ExpenseItem {
@@ -107,6 +124,8 @@ interface AppData {
   businesses: Business[];
   businessId: string; // העסק האחרון שנבחר למסמך
   clients: ClientRecord[];
+  unknownFiles: UnknownFile[];
+  relations: Relation[]; // חיבורים בין לקוחות שאושרו או בוטלו
   expenses: ExpenseItem[];
   packages: PackageScript[];
   quoteTemplate: string;
@@ -147,6 +166,8 @@ const DEFAULT_DATA: AppData = {
   businesses: [{ id: "business-1", name: "", logo: "", phone: "", email: "", taxId: "" }],
   businessId: "business-1",
   clients: [],
+  unknownFiles: [],
+  relations: [],
   expenses: [],
   packages: DEFAULT_PACKAGES,
   quoteTemplate: "תנאי תשלום: {תנאי תשלום}\nתוקף ההצעה: 14 יום.",
@@ -346,6 +367,10 @@ const emptyClient = (): ClientRecord => ({
   result: "",
   fixedTotal: 0,
   importedText: "",
+  folder: "",
+  fileSize: 0,
+  textStored: false,
+  importNote: "",
 });
 
 const emptyBusiness = (): Business => ({ id: newId("business"), name: "", logo: "", phone: "", email: "", taxId: "" });
@@ -404,6 +429,8 @@ const summarize = (c: ClientRecord, today: string): Summary => {
       c.email,
       c.eventName,
       c.services,
+      c.location,
+      c.folder,
       c.phone,
       `0${c.phone.slice(3)}`,
       showDate(c.eventDate),
@@ -505,9 +532,22 @@ const normalizeData = (raw: Partial<AppData>): AppData => ({
   ...DEFAULT_DATA,
   ...raw,
   clients: (raw.clients ?? []).map((c) => ({ ...emptyClient(), ...c })),
+  unknownFiles: raw.unknownFiles ?? [],
+  relations: raw.relations ?? [],
   expenses: raw.expenses ?? [],
   businesses: raw.businesses?.length ? raw.businesses : DEFAULT_DATA.businesses,
 });
+
+// שדה ריק לא נשמר. כך נכנסות אלפי הצעות לזיכרון של הדפדפן. ערך שריק אבל שונה מברירת המחדל כן נשמר
+const isBlank = (v: unknown) =>
+  v === undefined || v === "" || v === 0 || v === false || (typeof v === "object" && v !== null && Object.keys(v).length === 0);
+const packData = (data: AppData) => {
+  const blank = emptyClient() as unknown as Record<string, unknown>;
+  return JSON.stringify({
+    ...data,
+    clients: data.clients.map((c) => Object.fromEntries(Object.entries(c).filter(([k, v]) => !isBlank(v) || !isBlank(blank[k])))),
+  });
+};
 
 const loadData = (fallback: AppData = DEFAULT_DATA): AppData => {
   let raw: string | null = null;
@@ -553,6 +593,13 @@ const saveFile = async (blob: Blob) => {
 const readFile = (id: string) => fileStore<Blob | undefined>("readonly", (s) => s.get(id));
 const deleteFile = (id: string) => {
   if (id) fileStore("readwrite", (s) => s.delete(id)).catch(() => undefined);
+};
+
+const textKey = (clientId: string) => `text-${clientId}`;
+const readText = (clientId: string) => fileStore<string | undefined>("readonly", (s) => s.get(textKey(clientId)));
+const deleteQuoteFiles = (c: ClientRecord) => {
+  deleteFile(c.fileId);
+  if (c.textStored) deleteFile(textKey(c.id));
 };
 
 const blobToDataUrl = (blob: Blob) =>
@@ -707,7 +754,7 @@ const listSnapshots = async () => {
     .reverse();
 };
 const saveSnapshot = async (key: string, data: AppData) => {
-  await fileStore("readwrite", (s) => s.put(new Blob([JSON.stringify(data)], { type: "application/json" }), SNAPSHOT + key));
+  await fileStore("readwrite", (s) => s.put(new Blob([packData(data)], { type: "application/json" }), SNAPSHOT + key));
   const days = (await listSnapshots()).filter((k) => /\d$/.test(k));
   for (const old of days.slice(SNAPSHOT_DAYS)) await fileStore("readwrite", (s) => s.delete(old));
 };
@@ -1097,7 +1144,10 @@ const quotePdf = (c: ClientRecord, notes: string): PdfContent => {
     ["תאריך", c.eventDate && shortDate(c.eventDate)],
     ["שעות", c.hours],
     ["מיקום", c.location],
-    ["טלפון איש קשר", [c.contactName, c.phone && ltr(showPhone(c.phone)), c.email && ltr(c.email)].filter(Boolean).join(" ")],
+    [
+      c.phone || !c.email ? "טלפון איש קשר" : "מייל איש קשר",
+      [c.contactName, c.phone && ltr(showPhone(c.phone)), c.email && ltr(c.email)].filter(Boolean).join(" "),
+    ],
   ];
   const fixedNotes = noteLines(notes)
     .filter((note) => !c.hiddenNotes.includes(note))
@@ -1182,14 +1232,18 @@ interface PdfJsPage {
   getViewport: (o: { scale: number }) => { width: number; height: number };
   render: (o: { canvasContext: CanvasRenderingContext2D; viewport: unknown }) => { promise: Promise<void> };
 }
+type PdfDoc = { numPages: number; getPage: (n: number) => Promise<PdfJsPage> };
 interface PdfJs {
   GlobalWorkerOptions: { workerSrc: string };
-  getDocument: (o: { data: ArrayBuffer }) => {
-    promise: Promise<{ numPages: number; getPage: (n: number) => Promise<PdfJsPage> }>;
+  PDFWorker: new () => object;
+  getDocument: (o: { data: ArrayBuffer; worker: object }) => {
+    promise: Promise<PdfDoc>;
+    destroy: () => Promise<void>;
   };
 }
 
 let pdfJsPromise: Promise<PdfJs> | null = null;
+let pdfWorker: object | null = null; // אחד לכל הקבצים. פתיחה מחדש לכל קובץ מאטה פי כמה
 const loadPdfJs = () => {
   pdfJsPromise ??= new Promise<PdfJs>((resolve, reject) => {
     const script = document.createElement("script");
@@ -1253,7 +1307,15 @@ const fixReversedHebrew = (text: string) => {
 
 const readPdf = async (file: File): Promise<{ text: string; images: Blob[] }> => {
   const lib = await loadPdfJs();
-  const doc = await lib.getDocument({ data: await file.arrayBuffer() }).promise;
+  const task = lib.getDocument({ data: await file.arrayBuffer(), worker: (pdfWorker ??= new lib.PDFWorker()) });
+  try {
+    return await readPdfPages(await task.promise);
+  } finally {
+    void task.destroy(); // בלי זה אלפי קבצים ממלאים את הזיכרון
+  }
+};
+
+const readPdfPages = async (doc: PdfDoc): Promise<{ text: string; images: Blob[] }> => {
   const lines: string[] = [];
   const images: Blob[] = [];
   for (let n = 1; n <= Math.min(doc.numPages, 15); n++) {
@@ -1284,27 +1346,13 @@ const readPdf = async (file: File): Promise<{ text: string; images: Blob[] }> =>
   return { text: fixReversedHebrew(lines.join("\n")), images };
 };
 
-// DOCX הוא קובץ ZIP. מוצאים בו את המסמך הראשי ופותחים אותו עם הפענוח המובנה בדפדפן
+// DOCX הוא קובץ ZIP. קוראים ממנו את המסמך הראשי ואת הכותרת העליונה
 const readDocx = async (file: File) => {
-  const buffer = await file.arrayBuffer();
-  const view = new DataView(buffer);
-  let end = buffer.byteLength - 22;
-  while (end >= 0 && view.getUint32(end, true) !== 0x06054b50) end--;
-  if (end < 0) throw new Error("not a zip");
-  let at = view.getUint32(end + 16, true);
   let body: string | null = null;
   let header = "";
-  for (let i = view.getUint16(end + 10, true); i > 0; i--) {
-    const nameLength = view.getUint16(at + 28, true);
-    const name = new TextDecoder().decode(new Uint8Array(buffer, at + 46, nameLength));
+  for (const { name, read } of await zipEntries(file)) {
     if (/^word\/(document|header\d*)\.xml$/.test(name)) {
-      const local = view.getUint32(at + 42, true);
-      const start = local + 30 + view.getUint16(local + 26, true) + view.getUint16(local + 28, true);
-      const packed = new Blob([buffer.slice(start, start + view.getUint32(at + 20, true))]);
-      const isPacked = view.getUint16(at + 10, true) === 8;
-      const xml = await new Response(
-        isPacked ? packed.stream().pipeThrough(new DecompressionStream("deflate-raw")) : packed,
-      ).text();
+      const xml = await (await read()).text();
       const doc = new DOMParser().parseFromString(xml, "application/xml");
       const textOf = (node: Element): string =>
         Array.from(node.getElementsByTagName("*"))
@@ -1330,7 +1378,6 @@ const readDocx = async (file: File) => {
       if (name === "word/document.xml") body = lines.join("\n");
       else header += `${lines.join("\n")}\n`;
     }
-    at += 46 + nameLength + view.getUint16(at + 30, true) + view.getUint16(at + 32, true);
   }
   if (body === null) throw new Error("no document");
   return header + body;
@@ -1722,9 +1769,113 @@ interface ImportItem {
   totals?: Record<ClientType, number>; // המחיר הסופי לפי סוג הלקוח
 }
 
-const describeGaps = (c: ClientRecord) => {
-  const gaps = [!c.name && "שם", !dealDate(c) && "תאריך", !c.fixedTotal && "מחיר"].filter(Boolean);
+const describeGaps = (c: ClientRecord, withContact = true) => {
+  const gaps = [
+    !c.name && "שם",
+    !dealDate(c) && "תאריך",
+    !c.fixedTotal && "מחיר",
+    withContact && !c.phone && !c.email && "טלפון או מייל",
+  ].filter(Boolean);
   return gaps.length ? `לא נמצא: ${gaps.join(", ")}` : "";
+};
+
+interface ReadResult {
+  file: File;
+  text: string;
+  images: Blob[];
+  note: string;
+  fromImage?: boolean;
+  offline?: boolean;
+}
+
+const isTextEmpty = (t: string) => t.replace(/\s/g, "").length < 30;
+
+// תמונה או קובץ סרוק: קוראים את הטקסט מתוך התמונה עצמה. skipScan מחזיר null, כדי לדחות את הקריאה האיטית לסוף
+const readQuote = async (file: File, skipScan = false): Promise<ReadResult | null> => {
+  try {
+    const { text, images } = await readQuoteFile(file);
+    if (!isTextEmpty(text)) return { file, text, images, note: "" };
+    if (skipScan && images.length > 0) return null;
+    const seen = images.length ? await readImages(images, joinPdfLine).catch(() => null) : "";
+    const note =
+      seen === null
+        ? "לא הצלחנו לקרוא את התמונה. צריך אינטרנט בפעם הראשונה"
+        : isTextEmpty(seen)
+          ? "לא נמצא טקסט ברור בתמונה. ממלאים ביד"
+          : "";
+    return { file, text: seen ?? "", images, note, fromImage: !note, offline: seen === null && !navigator.onLine };
+  } catch (err) {
+    const offline = (err as Error).message === "offline";
+    const note = offline ? "צריך חיבור לאינטרנט כדי לקרוא PDF" : "לא ניתן לקרוא את הקובץ";
+    return { file, text: "", images: [], note, offline };
+  }
+};
+
+// טלפון או מייל שחוזר אצל כמה לקוחות שונים הוא של העסק עצמו
+const trackOwnContacts = (businesses: Business[]) => {
+  let total = 0;
+  const kinds = [
+    { pattern: PHONE_PATTERN, normal: normalizePhone, known: businesses.map((b) => normalizePhone(b.phone)) },
+    {
+      pattern: EMAIL_PATTERN,
+      normal: (e: string) => e.toLowerCase(),
+      known: businesses.map((b) => b.email.trim().toLowerCase()),
+    },
+  ].map((kind) => ({ ...kind, seen: new Map<string, { files: number; customers: Set<string> }>() }));
+  return {
+    add: ({ file, text }: ReadResult) => {
+      total++;
+      const customer = text.match(/לכבוד.*/)?.[0].replace(/\s+/g, " ") ?? file.name;
+      for (const { pattern, normal, seen } of kinds)
+        for (const value of new Set((text.match(pattern) ?? []).map(normal))) {
+          const entry = seen.get(value) ?? { files: 0, customers: new Set<string>() };
+          entry.files++;
+          entry.customers.add(customer);
+          seen.set(value, entry);
+        }
+    },
+    own: () =>
+      kinds.map(({ known, seen }) => {
+        const own = new Set(known.filter(Boolean));
+        for (const [value, { files, customers }] of seen)
+          if (files >= 3 && files > total / 2 && customers.size >= 2) own.add(value);
+        return own;
+      }),
+  };
+};
+
+const toImportItem = (
+  { file, text, images, note, fromImage }: ReadResult,
+  [ownPhones, ownEmails]: Set<string>[],
+  automatic = false,
+): Omit<ImportItem, "duplicate"> => {
+  const { parsed, totals, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones, ownEmails);
+  const client: ClientRecord = {
+    ...emptyClient(),
+    stillPhotographers: 0,
+    ...parsed,
+    offerDate: parsed.offerDate || "",
+    sourceFile: file.name,
+    fileSize: file.size,
+  };
+  return {
+    client,
+    file,
+    images,
+    text,
+    note:
+      note ||
+      (blankForm
+        ? warning
+        : [
+            describeGaps(client, !automatic) || (nameFromFile && "השם נלקח משם הקובץ"),
+            warning,
+            fromImage && "נקרא מתוך תמונה. כדאי לעבור על המספרים",
+          ]
+            .filter(Boolean)
+            .join(". ")),
+    totals,
+  };
 };
 
 const readImportFiles = async (
@@ -1733,91 +1884,366 @@ const readImportFiles = async (
   businesses: Business[],
   onProgress: (done: number) => void,
 ): Promise<ImportItem[]> => {
-  const read: { file: File; text: string; images: Blob[]; note: string; fromImage?: boolean }[] = [];
+  const read: ReadResult[] = [];
+  const tracker = trackOwnContacts(businesses);
   for (const file of files) {
-    try {
-      const { text, images } = await readQuoteFile(file);
-      const isEmpty = (t: string) => t.replace(/\s/g, "").length < 30;
-      if (!isEmpty(text)) read.push({ file, text, images, note: "" });
-      else {
-        // תמונה או קובץ סרוק: קוראים את הטקסט מתוך התמונה עצמה
-        const seen = images.length ? await readImages(images, joinPdfLine).catch(() => null) : "";
-        const note =
-          seen === null
-            ? "לא הצלחנו לקרוא את התמונה. צריך אינטרנט בפעם הראשונה"
-            : isEmpty(seen)
-              ? "לא נמצא טקסט ברור בתמונה. ממלאים ביד"
-              : "";
-        read.push({ file, text: seen ?? "", images, note, fromImage: !note });
-      }
-    } catch (err) {
-      const offline = (err as Error).message === "offline";
-      read.push({ file, text: "", images: [], note: offline ? "צריך חיבור לאינטרנט כדי לקרוא PDF" : "לא ניתן לקרוא את הקובץ" });
-    }
+    const result = await readQuote(file);
+    if (!result) continue;
+    read.push(result);
+    tracker.add(result);
     onProgress(read.length);
   }
   await closeReaders();
-  // טלפון או מייל שחוזר אצל כמה לקוחות שונים הוא של העסק עצמו
-  const ownOf = (pattern: RegExp, normal: (value: string) => string, known: string[]) => {
-    const seen = new Map<string, { files: number; customers: Set<string> }>();
-    for (const { file, text } of read) {
-      const customer = text.match(/לכבוד.*/)?.[0].replace(/\s+/g, " ") ?? file.name;
-      for (const value of new Set((text.match(pattern) ?? []).map(normal))) {
-        const entry = seen.get(value) ?? { files: 0, customers: new Set<string>() };
-        entry.files++;
-        entry.customers.add(customer);
-        seen.set(value, entry);
-      }
-    }
-    const own = new Set(known.filter(Boolean));
-    for (const [value, { files, customers }] of seen)
-      if (files >= 3 && files > read.length / 2 && customers.size >= 2) own.add(value);
-    return own;
-  };
-  const ownPhones = ownOf(
-    PHONE_PATTERN,
-    normalizePhone,
-    businesses.map((b) => normalizePhone(b.phone)),
-  );
-  const ownEmails = ownOf(
-    EMAIL_PATTERN,
-    (e) => e.toLowerCase(),
-    businesses.map((b) => b.email.trim().toLowerCase()),
-  );
-
-  return read.map(({ file, text, images, note, fromImage }) => {
-    const { parsed, totals, nameFromFile, warning, blankForm } = parseQuote(text, file.name, ownPhones, ownEmails);
-    const client: ClientRecord = {
-      ...emptyClient(),
-      stillPhotographers: 0,
-      ...parsed,
-      offerDate: parsed.offerDate || "",
-      sourceFile: file.name,
-    };
-    const duplicate = existing.some(
-      (c) => c.sourceFile === file.name && (!client.fixedTotal || c.fixedTotal === client.fixedTotal),
-    );
+  const own = tracker.own();
+  return read.map((result) => {
+    const item = toImportItem(result, own);
+    const { sourceFile, fixedTotal } = item.client;
     return {
-      client,
-      file,
-      images,
-      text,
-      note:
-        note ||
-        (blankForm
-          ? warning
-          : [
-              describeGaps(client) || (nameFromFile && "השם נלקח משם הקובץ"),
-              warning,
-              fromImage && "נקרא מתוך תמונה. כדאי לעבור על המספרים",
-            ]
-              .filter(Boolean)
-              .join(". ")),
-      duplicate,
-      totals,
+      ...item,
+      duplicate: existing.some((c) => c.sourceFile === sourceFile && (!fixedTotal || c.fixedTotal === fixedTotal)),
     };
   });
 };
+
+// שם הלקוח מתוך שם התיקייה, כשהתיקייה לא סתם "הצעות 2022"
+const nameFromFolder = (folder: string) => {
+  const clean = (folder.split("/").pop() ?? "")
+    .replace(/[_\-–.,()]+/g, " ")
+    .replace(
+      /(^|\s)(?:ה?הצעות|ה?הצעת|מחיר|ה?לקוחות|ה?לקוח|חתונות|חתונה|אירועים|אירוע|עסקיים?|פרטיים?|ישנות|ישן|חדשות|חדש|ארכיון|סגורות|פתוחות|חוזים|מסמכים|שונות|כללי|שנת)(?=\s|$)/g,
+      " ",
+    )
+    .replace(new RegExp(`(^|\\s)(?:${HEBREW_MONTHS.join("|")})(?=\\s|$)`, "g"), " ")
+    .replace(/\d+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return /[א-ת]{2}/.test(clean) ? clean : "";
+};
+
+// הצעת מחיר צריכה שם לקוח, ולפחות שניים מהפרטים שהאפליקציה מכירה. מחזיר ריק כשהכול תקין, או מה הבעיה
+const whyNotQuote = (c: ClientRecord, text: string, note: string) => {
+  if (isTextEmpty(text)) return note || "אין בו טקסט שאפשר לקרוא";
+  const isQuote = /הצעת\s*מחיר|הצעה\s+ל|חוזה|הזמנת\s+(?:צילום|עבודה|שירות)/.test(text);
+  if (!isQuote && /חשבונית|קבלה\s*(?:מס|\d)|תעודת משלוח/.test(text)) return "נראה כמו חשבונית או קבלה, לא הצעת מחיר";
+  if (/טופס (?:אירוע|פרטים)/.test(text) && c.fixedTotal === 0) return "זה טופס ולא הצעת מחיר";
+  const found = [c.fixedTotal > 0, dealDate(c) !== "", c.phone + c.email !== "", c.services !== ""].filter(Boolean).length;
+  if (c.name && (isQuote ? found >= 1 : c.fixedTotal > 0 && found >= 3)) return "";
+  const missing = [
+    !c.name && "שם לקוח",
+    !c.fixedTotal && "מחיר",
+    !dealDate(c) && "תאריך",
+    !c.phone && !c.email && "טלפון או מייל",
+    !c.services && "שירותי צילום",
+  ].filter(Boolean);
+  return isQuote || missing.length > 0 ? `לא נמצא בו: ${missing.join(", ")}` : "לא כתוב בו שזו הצעת מחיר";
+};
+
+/* ---------- אלפי קבצים: תור שנשמר בטלפון, וממשיך מאיפה שעצר ---------- */
+
+const BULK_FROM = 21; // עד 20 קבצים עוברים במסך הבדיקה. מעבר לזה הלקוחות נפתחים לבד
+const QUEUE_KEY = "import-queue";
+const SHARED = "shared-"; // כתוב גם ב-sw.template.js
+const QUOTE_FILE = /\.(?:pdf|docx?|jpe?g|png|webp|heic)$/i;
+const isZip = (file: File) => /\.zip$/i.test(file.name);
+
+interface QueueItem {
+  fileId: string;
+  name: string;
+  size: number;
+  type: string;
+  folder?: string;
+  scan?: boolean; // סרוק: נקרא אחרי כל השאר, כי זה איטי
+}
+interface BulkState {
+  phase: "copy" | "read" | "paused" | "done";
+  copied: number;
+  total: number;
+  done: number;
+  added: number;
+  skipped: number;
+  failed: number;
+  checks: number;
+  unknown: number;
+  resumed?: boolean; // הספירה מתחילה מהפתיחה האחרונה, ולא מתחילת ההעלאה
+  note: string;
+}
+const NEW_BULK: BulkState = {
+  phase: "copy",
+  copied: 0,
+  total: 0,
+  done: 0,
+  added: 0,
+  skipped: 0,
+  failed: 0,
+  checks: 0,
+  unknown: 0,
+  note: "",
+};
+
+const typeOf = (name: string) => {
+  const ending = name.split(".").pop()?.toLowerCase() ?? "";
+  if (ending === "pdf") return "application/pdf";
+  return /^(?:jpe?g|png|webp|heic)$/.test(ending) ? `image/${ending.replace("jpg", "jpeg")}` : "";
+};
+
+const within = <T,>(work: Promise<T>, ms: number, otherwise: T) =>
+  Promise.race([work, new Promise<T>((resolve) => setTimeout(() => resolve(otherwise), ms))]);
+
+function useBulkImport(
+  latest: React.MutableRefObject<AppData>,
+  addResults: (records: ClientRecord[], unknown: UnknownFile[]) => Promise<boolean>,
+) {
+  const [bulk, setBulk] = useState<BulkState | null>(null);
+  const live = useRef<BulkState | null>(null);
+  const shownAt = useRef(0);
+  const queue = useRef<QueueItem[]>([]);
+  const running = useRef(false);
+  const stop = useRef(false);
+  const ready = useRef<Promise<void>>(Promise.resolve()); // התור מהפעם הקודמת נטען לפני שמוסיפים אליו
+  const addRef = useRef(addResults);
+  addRef.current = addResults;
+
+  const show = useCallback((patch: Partial<BulkState>, now = true) => {
+    live.current = { ...(live.current ?? NEW_BULK), ...patch };
+    if (!now && Date.now() - shownAt.current < 300) return;
+    shownAt.current = Date.now();
+    setBulk(live.current);
+  }, []);
+  const count = useCallback(
+    (key: "copied" | "done" | "added" | "skipped" | "failed" | "checks" | "unknown", by = 1) =>
+      show({ [key]: (live.current ?? NEW_BULK)[key] + by }, false),
+    [show],
+  );
+  const saveQueue = useCallback(() => fileStore("readwrite", (s) => s.put(queue.current, QUEUE_KEY)), []);
+
+  const run = useCallback(async () => {
+    if (running.current || queue.current.length === 0) return;
+    running.current = true;
+    stop.current = false;
+    let note = "";
+    show({ phase: "read", note: "" });
+    // המסך נשאר דולק כל עוד קוראים
+    let awake: { release: () => Promise<void> } | null = null;
+    const keepAwake = () => {
+      const { wakeLock } = navigator as unknown as { wakeLock?: { request: (t: string) => Promise<typeof awake> } };
+      if (!document.hidden)
+        wakeLock?.request("screen").then(
+          (lock) => (awake = lock),
+          () => undefined,
+        );
+    };
+    keepAwake();
+    document.addEventListener("visibilitychange", keepAwake);
+    const tracker = trackOwnContacts(latest.current.businesses);
+    try {
+      while (queue.current.length > 0 && !stop.current) {
+        const ready = queue.current.filter((q) => !q.scan);
+        const batch = ready.length > 0 ? ready.slice(0, 25) : queue.current.slice(0, 4);
+        const have = new Set([...latest.current.clients, ...latest.current.unknownFiles].map((c) => c.fileId));
+        const finished = new Set<string>();
+        const read: { item: QueueItem; result: ReadResult }[] = [];
+        for (const item of batch) {
+          if (stop.current) break;
+          const blob = have.has(item.fileId) ? undefined : await readFile(item.fileId);
+          if (!blob) {
+            finished.add(item.fileId);
+            count("done");
+            continue;
+          }
+          const file = new File([blob], item.name, { type: item.type || blob.type });
+          const stuck: ReadResult = { file, text: "", images: [], note: "לא ניתן לקרוא את הקובץ" };
+          const result = await within(readQuote(file, !item.scan), 90000, stuck);
+          if (!result) {
+            item.scan = true;
+            continue;
+          }
+          if (result.offline) {
+            note = "צריך אינטרנט כדי להמשיך לקרוא.";
+            stop.current = true;
+            break;
+          }
+          tracker.add(result);
+          read.push({ item, result });
+          finished.add(item.fileId);
+          count("done");
+        }
+        const own = tracker.own();
+        const records: ClientRecord[] = [];
+        const unknown: UnknownFile[] = [];
+        for (const { item, result } of read) {
+          const { client, note: importNote } = toImportItem(result, own, true);
+          const text = client.importedText;
+          const folder = item.folder ?? "";
+          const folderName = nameFromFolder(folder);
+          const nameMissing = !client.name;
+          if (nameMissing) client.name = folderName;
+          if (!client.eventDate) client.eventDate = findDates(folder)[0] ?? "";
+          const reason = whyNotQuote(client, result.text, result.note);
+          if (reason) {
+            const { name, phone, email, eventDate, location, fixedTotal } = client;
+            unknown.push({
+              id: newId("unknown"),
+              fileId: item.fileId,
+              name: item.name,
+              folder,
+              size: item.size,
+              reason,
+              guess: { name, phone, email, eventDate, location, fixedTotal },
+            });
+            continue;
+          }
+          if (text) await fileStore("readwrite", (s) => s.put(text, textKey(client.id)));
+          records.push({
+            ...client,
+            name: client.name.trim(),
+            fileId: item.fileId,
+            folder,
+            importedText: "",
+            textStored: text !== "",
+            importNote: nameMissing ? importNote.replace("לא נמצא: שם", "השם נלקח משם התיקייה") : importNote,
+          });
+        }
+        if (records.length + unknown.length > 0 && !(await addRef.current(records, unknown))) {
+          note = "אין יותר מקום לנתונים במכשיר.";
+          break;
+        }
+        queue.current = queue.current.filter((q) => !finished.has(q.fileId));
+        await saveQueue();
+        count("added", records.length);
+        count("unknown", unknown.length);
+        count("checks", records.filter((c) => c.importNote).length);
+      }
+    } catch {
+      note = "הקריאה נעצרה. מה שכבר נקרא נשמר.";
+    }
+    document.removeEventListener("visibilitychange", keepAwake);
+    (awake as { release: () => Promise<void> } | null)?.release().catch(() => undefined);
+    await closeReaders();
+    running.current = false;
+    show({ phase: queue.current.length > 0 ? "paused" : "done", note });
+  }, [count, latest, saveQueue, show]);
+
+  const add = useCallback(
+    async (files: File[]) => {
+      await ready.current;
+      const fresh = !running.current && queue.current.length === 0;
+      if (fresh) live.current = null;
+      show({ phase: running.current ? "read" : "copy" });
+      const sources: { name: string; size: number; type: string; folder?: string; read: () => Promise<Blob> }[] = [];
+      const others: UnknownFile[] = []; // סוגי קבצים שלא נקראים. רק מדווחים עליהם
+      for (const file of files) {
+        if (!isZip(file)) {
+          if (QUOTE_FILE.test(file.name) || file.type.startsWith("image/"))
+            sources.push({ name: file.name, size: file.size, type: file.type, read: async () => file });
+          else count("failed");
+          continue;
+        }
+        try {
+          const entries = (await zipEntries(file)).filter(
+            (e) => !/(?:^|\/)(?:\.|__MACOSX|Thumbs\.db|desktop\.ini)/i.test(e.name) && e.size > 0,
+          );
+          // תיקייה אחת שעוטפת את הכול לא אומרת כלום
+          const first = entries[0]?.name.split("/")[0];
+          const wrapped = entries.every((e) => e.name.startsWith(`${first}/`));
+          for (const entry of entries) {
+            const path = entry.name.split("/").slice(wrapped ? 1 : 0);
+            const name = path.pop() ?? "";
+            const folder = path.join("/");
+            if (QUOTE_FILE.test(name)) sources.push({ name, size: entry.size, type: typeOf(name), folder, read: entry.read });
+            else
+              others.push({
+                id: newId("unknown"),
+                fileId: "",
+                name,
+                folder,
+                size: entry.size,
+                reason: "סוג קובץ שהאפליקציה לא קוראת",
+                guess: {},
+              });
+          }
+        } catch {
+          count("failed");
+        }
+      }
+      const room = await navigator.storage?.estimate?.().catch(() => undefined);
+      const needed = sources.reduce((sum, x) => sum + x.size, 0);
+      if (room?.quota && needed > room.quota - (room.usage ?? 0)) {
+        show({ phase: "paused", note: `אין מספיק מקום בטלפון. צריך עוד ${Math.ceil(needed / 1e6)} מגה.` });
+        return;
+      }
+      const keyOf = (name: string, size: number) => `${name}|${size}`;
+      const known = new Set([
+        ...latest.current.clients.filter((c) => c.fileSize > 0).map((c) => keyOf(c.sourceFile, c.fileSize)),
+        ...latest.current.unknownFiles.map((u) => keyOf(u.name, u.size)),
+        ...queue.current.map((q) => keyOf(q.name, q.size)),
+      ]);
+      const newOthers = others.filter((u) => !known.has(keyOf(u.name, u.size)));
+      if (newOthers.length > 0) {
+        await addRef.current([], newOthers);
+        count("unknown", newOthers.length);
+      }
+      show({ total: (live.current?.total ?? 0) + sources.length });
+      let full = false;
+      for (const source of sources) {
+        const key = keyOf(source.name, source.size);
+        if (known.has(key)) {
+          count("skipped");
+          show({ total: (live.current?.total ?? 1) - 1 }, false);
+          continue;
+        }
+        try {
+          const fileId = await saveFile(await source.read());
+          known.add(key);
+          const { name, size, type, folder } = source;
+          queue.current = [...queue.current, { fileId, name, size, type, folder }];
+          count("copied");
+        } catch (err) {
+          full = (err as Error)?.name === "QuotaExceededError";
+          count("failed");
+          show({ total: (live.current?.total ?? 1) - 1 }, false);
+          if (full) break;
+        }
+        if (queue.current.length % 25 === 0) await saveQueue().catch(() => undefined);
+      }
+      await saveQueue().catch(() => undefined);
+      if (queue.current.length === 0) show({ phase: "done", note: full ? "אין מקום בטלפון." : "" });
+      else void run();
+    },
+    [count, latest, run, saveQueue, show],
+  );
+
+  // האפליקציה נסגרה באמצע? ממשיכים לבד
+  useEffect(() => {
+    ready.current = fileStore<QueueItem[] | undefined>("readonly", (s) => s.get(QUEUE_KEY))
+      .then((saved) => {
+        if (!saved?.length || queue.current.length > 0) return;
+        queue.current = saved;
+        show({ total: saved.length, copied: saved.length, resumed: true });
+        void run();
+      })
+      .catch(() => undefined);
+  }, [run, show]);
+
+  return {
+    bulk,
+    add,
+    resume: run,
+    pause: () => {
+      stop.current = true;
+      show({ note: "עוצר אחרי הקובץ הזה…" });
+    },
+    cancel: async () => {
+      queue.current.forEach((q) => deleteFile(q.fileId));
+      queue.current = [];
+      await saveQueue().catch(() => undefined);
+      show({ phase: "done", note: "" });
+    },
+    close: () => {
+      live.current = null;
+      setBulk(null);
+    },
+  };
+}
 
 const AI_PROMPT = `לפניך הצעת מחיר ישנה של עסק צילום. החזר JSON בלבד עם השדות:
 name (שם הלקוח שקיבל את ההצעה, לא שם העסק המצלם), clientType ("פרטי" או "עסקי"), phone (טלפון הלקוח, או ""),
@@ -1855,50 +2281,97 @@ const applyAI = (item: ImportItem, answer: unknown): ImportItem => {
 
 /* ---------- היסטוריה: כל ההצעות של אותו לקוח ---------- */
 
-const nameKeys = new Map<string, string>();
-const nameKey = (name: string) => {
-  let key = nameKeys.get(name);
-  if (key === undefined) {
-    key = name
-      .replace(/["״'׳.,\-–]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-    nameKeys.set(name, key);
-  }
-  return key;
-};
-const isSameCustomer = (a: ClientRecord, b: ClientRecord) =>
-  (a.phone !== "" && a.phone === b.phone) || (nameKey(a.name) !== "" && nameKey(a.name) === nameKey(b.name));
-
 interface Customer {
   latest: ClientRecord;
   count: number;
   closed: number;
   closedTotal: number;
+  contact: string; // טלפון, ואם אין אז מייל
 }
 
-const groupCustomers = (clients: ClientRecord[]): Customer[] => {
-  const byPhone = new Map<string, Customer>();
-  const byName = new Map<string, Customer>();
-  const groups: Customer[] = [];
-  for (const c of clients) {
-    const key = nameKey(c.name);
-    let group = (c.phone && byPhone.get(c.phone)) || (key && byName.get(key)) || undefined;
-    if (!group) {
-      group = { latest: c, count: 0, closed: 0, closedTotal: 0 };
-      groups.push(group);
-    }
-    if (c.phone) byPhone.set(c.phone, group);
-    if (key) byName.set(key, group);
-    group.count++;
-    if (dealDate(c) > dealDate(group.latest)) group.latest = c;
+const contactOf = (group: ClientRecord[]) => {
+  const phone = group.find((c) => c.phone)?.phone;
+  return phone ? showPhone(phone) : (group.find((c) => c.email)?.email ?? "");
+};
+
+// שורה לכל לקוח, מתוך ההצעות שעברו את הסינון
+const listCustomers = (shown: ClientRecord[], { groups, groupOf }: CustomerMap): Customer[] => {
+  const found = new Map<number, Customer>();
+  for (const c of shown) {
+    const n = groupOf.get(c.id);
+    if (n === undefined) continue;
+    let row = found.get(n);
+    if (!row) found.set(n, (row = { latest: c, count: 0, closed: 0, closedTotal: 0, contact: contactOf(groups[n]) }));
+    row.count++;
+    if (dealDate(c) > dealDate(row.latest)) row.latest = c;
     if (isClosedDeal(c)) {
-      group.closed++;
-      group.closedTotal += getTotal(c);
+      row.closed++;
+      row.closedTotal += getTotal(c);
     }
   }
-  return groups;
+  return [...found.values()];
+};
+
+/* ---------- סדר הרשימה והציר שלה ---------- */
+
+type SortKey = "date" | "name" | "surname" | "place" | "folder";
+interface ListSort {
+  by: SortKey;
+  oldFirst: boolean; // רק בתאריך
+}
+const SORTS: [SortKey, string][] = [
+  ["date", "תאריך אירוע"],
+  ["name", "שם"],
+  ["surname", "שם משפחה"],
+  ["place", "מיקום"],
+  ["folder", "תיקייה"],
+];
+
+const LAST = "\uffff";
+const letterOf = (text: string) => text.match(/[א-תa-z]/i)?.[0].toUpperCase() ?? "#";
+// head: הכותרת שמעל הקבוצה. jump: התחנה בציר
+const placeInList = (c: ClientRecord, by: SortKey): { order: string; head: string; jump: string } => {
+  if (by === "date") {
+    if (!c.eventDate) return { order: "9999", head: "ללא תאריך אירוע", jump: "ללא" };
+    const year = c.eventDate.slice(0, 4);
+    return { order: c.eventDate, head: `${HEBREW_MONTHS[Number(c.eventDate.slice(5, 7)) - 1]} ${year}`, jump: year };
+  }
+  if (by === "place") {
+    const key = placeKey(c.location);
+    return key
+      ? { order: `${key} ${c.eventDate}`, head: c.location.trim(), jump: letterOf(key) }
+      : { order: LAST, head: "ללא מיקום", jump: "ללא" };
+  }
+  if (by === "folder")
+    return c.folder
+      ? { order: `${c.folder} ${c.eventDate}`, head: c.folder.replace(/\//g, " / "), jump: c.folder.split("/")[0].slice(0, 16) }
+      : { order: LAST, head: "ללא תיקייה", jump: "ללא" };
+  const name = nameKey(c.name);
+  const order = by === "surname" ? `${surnameOf(c.name) || name} ${name}` : name;
+  return { order, head: letterOf(order), jump: letterOf(order) };
+};
+
+const hebrewOrder = new Intl.Collator("he");
+interface ListRow {
+  client: ClientRecord;
+  customer?: Customer;
+  head: string;
+  jump: string;
+}
+const sortRows = (rows: { client: ClientRecord; customer?: Customer }[], { by, oldFirst }: ListSort): ListRow[] => {
+  const keyed = rows.map((row) => ({ ...row, ...placeInList(row.client, by) }));
+  const way = by === "date" && !oldFirst ? -1 : 1;
+  keyed.sort((a, b) =>
+    by === "date" ? (a.order < b.order ? -way : a.order > b.order ? way : 0) : hebrewOrder.compare(a.order, b.order),
+  );
+  if (by !== "place") return keyed;
+  // אותו מקום שנכתב בשתי צורות מקבל כותרת אחת
+  const heads = new Map<string, string>();
+  return keyed.map((row) => {
+    const key = placeKey(row.client.location);
+    if (!heads.has(key)) heads.set(key, row.head);
+    return { ...row, head: heads.get(key)! };
+  });
 };
 
 /* ---------- רכיבי תצוגה ---------- */
@@ -2301,6 +2774,7 @@ function HelpSheet({
   onClose: () => void;
 }) {
   const help = topic === "all" ? null : HELP[topic];
+  const intro = topic in INTRO ? INTRO[topic as IntroKey] : null;
   return (
     <div
       className="fixed inset-0 z-[55] bg-[#1B0A36]/60 flex items-end sm:items-center justify-center"
@@ -2313,6 +2787,16 @@ function HelpSheet({
         <h2 className="font-bold text-2xl">{help ? help.title : "מה תרצי לדעת?"}</h2>
         {help ? (
           <>
+            {intro && (
+              <div className="bg-[#F3F0F8] rounded-xl p-3 text-[15px] space-y-1">
+                <p>
+                  <strong>מה רואים:</strong> {intro.see}
+                </p>
+                <p>
+                  <strong>מאיפה המידע:</strong> {intro.from}
+                </p>
+              </div>
+            )}
             <ol className="space-y-3">
               {help.steps.map((step, i) => (
                 <li key={step} className="flex gap-3">
@@ -2393,6 +2877,132 @@ function NewThing(props: { tip: TipKey; seen: string[]; onSeen: (key: TipKey) =>
         </div>
       )}
       <div onClickCapture={show ? () => props.onSeen(tip.key) : undefined}>{props.children}</div>
+    </div>
+  );
+}
+
+type Device = "android" | "iphone";
+const getDevice = (): Device => {
+  const { userAgent, maxTouchPoints } = navigator;
+  return /iPhone|iPad/.test(userAgent) || (/Macintosh/.test(userAgent) && maxTouchPoints > 1) ? "iphone" : "android";
+};
+// חלון בחירת הקבצים של המכשיר כולל את הדרייב. הדפדפן לא מאפשר לפתוח אותו ישר שם, ולכן יש הסבר
+const DRIVE_STEPS: Record<Device, string[]> = {
+  android: [
+    "לוחצים על הכפתור למטה, ונפתח חלון הקבצים.",
+    "לוחצים על שלושת הפסים למעלה ובוחרים Drive.",
+    "בוחרים קובץ. לחיצה ארוכה מאפשרת לסמן כמה ביחד.",
+  ],
+  iphone: [
+    "לוחצים על הכפתור למטה ובוחרים ״בחירת קבצים״.",
+    "לוחצים ״עיון״ למטה ובוחרים Google Drive.",
+    "לא מופיע? מתקינים את אפליקציית Google Drive, ואז בעיון: שלוש הנקודות, ״עריכה״, ומדליקים אותה.",
+  ],
+};
+
+// לקוח שכבר עבדו איתו: מכניסים את ההצעה הישנה שלו, והפרטים נקראים ממנה
+function ExistingClientSheet({ onFiles, onClose }: { onFiles: (files: File[]) => void; onClose: () => void }) {
+  const [drive, setDrive] = useState(false);
+  const input = useRef<HTMLInputElement | null>(null);
+  const photo = useRef<HTMLInputElement | null>(null);
+  const pick = () => input.current?.click();
+  const option =
+    "w-full min-h-[76px] flex items-center gap-4 rounded-xl bg-[#ECE7F5] hover:bg-[#DFD6EF] p-4 text-start focus:outline-none focus-visible:ring-2 focus-visible:ring-[#5B2BB5]";
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-[#1B0A36]/60 flex items-end sm:items-center justify-center"
+      role="dialog"
+      aria-modal="true"
+      aria-label="לקוח קיים"
+      onClick={(e) => e.target === e.currentTarget && onClose()}
+    >
+      <div className="bg-white rounded-t-2xl sm:rounded-2xl p-5 w-full max-w-md max-h-[85vh] overflow-y-auto space-y-4">
+        <div className="flex items-center justify-between gap-3">
+          <h2 className="font-bold text-2xl text-[#22103F]">{drive ? "העלאה מהדרייב" : "לקוח קיים"}</h2>
+          <button type="button" onClick={drive ? () => setDrive(false) : onClose} className={softBtn}>
+            {drive ? "חזרה" : "סגור"}
+          </button>
+        </div>
+        {drive ? (
+          <>
+            <ol className="space-y-3">
+              {DRIVE_STEPS[getDevice()].map((step, i) => (
+                <li key={step} className="flex gap-3">
+                  <span className="w-7 h-7 shrink-0 rounded-full bg-[#ECE7F5] text-[#2A1052] font-bold flex items-center justify-center">
+                    {i + 1}
+                  </span>
+                  <span className="pt-0.5">{step}</span>
+                </li>
+              ))}
+            </ol>
+            <button type="button" onClick={pick} className={`${darkBtn} w-full`}>
+              פתח את הקבצים
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="text-[#62557A]">
+              מעלים הצעות ישנות, ונפתח לקוח לכל שם. אפשר קובץ אחד, ואפשר אלפים. ההצעות נשמרות בדיוק כמו שהן, רק בטלפון הזה.
+            </p>
+            <button type="button" onClick={pick} className={option}>
+              <svg viewBox="0 0 24 24" className="w-8 h-8 shrink-0" fill="none" stroke="#2A1052" strokeWidth="1.8" aria-hidden>
+                <path
+                  d="M14 3H6v18h12V7zM14 3v4h4M12 17v-6m-2.5 2.5L12 11l2.5 2.5"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                />
+              </svg>
+              <span>
+                <span className="block font-bold text-lg text-[#22103F]">העלאת PDF או וורד</span>
+                <span className="block text-sm text-[#62557A]">קבצים ששמורים במכשיר, או תיקייה בקובץ ZIP</span>
+              </span>
+            </button>
+            <button type="button" onClick={() => photo.current?.click()} className={option}>
+              <svg viewBox="0 0 24 24" className="w-8 h-8 shrink-0" fill="none" stroke="#2A1052" strokeWidth="1.8" aria-hidden>
+                <path d="M4 8h3.5L9 5.5h6L16.5 8H20v11H4z" strokeLinejoin="round" />
+                <circle cx="12" cy="13" r="3.2" />
+              </svg>
+              <span>
+                <span className="block font-bold text-lg text-[#22103F]">צילום של הצעה</span>
+                <span className="block text-sm text-[#62557A]">תמונה או צילום מסך של הצעה ישנה</span>
+              </span>
+            </button>
+            <button type="button" onClick={() => setDrive(true)} className={option}>
+              <svg viewBox="0 0 24 24" className="w-8 h-8 shrink-0" fill="none" stroke="#2A1052" strokeWidth="1.8" aria-hidden>
+                <path d="M9 4h6l6.5 11-3 5h-13l-3-5zM9 4l6.5 11M15 4 5.5 20M2.5 15h19" strokeLinejoin="round" />
+              </svg>
+              <span>
+                <span className="block font-bold text-lg text-[#22103F]">העלאה מהדרייב</span>
+                <span className="block text-sm text-[#62557A]">קובץ ששמור ב־Google Drive</span>
+              </span>
+            </button>
+          </>
+        )}
+        <input
+          ref={input}
+          type="file"
+          multiple
+          accept=".pdf,.doc,.docx,.zip"
+          aria-label="קובץ של לקוח קיים"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) onFiles(files);
+          }}
+          className="hidden"
+        />
+        <input
+          ref={photo}
+          type="file"
+          multiple
+          accept="image/*"
+          aria-label="צילום של הצעה ישנה"
+          onChange={(e) => {
+            const files = Array.from(e.target.files ?? []);
+            if (files.length > 0) onFiles(files);
+          }}
+          className="hidden"
+        />
+      </div>
     </div>
   );
 }
@@ -2747,10 +3357,16 @@ const ClientRow = memo(function ClientRow({
       <DateBlock iso={c.eventDate} />
       <span className="flex-1 min-w-0">
         <span className="block font-bold text-base text-[#22103F] truncate">{c.name}</span>
+        {(c.phone || c.email) && (
+          <span className="block text-sm text-[#22103F] truncate">
+            <bdi>{c.phone ? showPhone(c.phone) : c.email}</bdi>
+          </span>
+        )}
         <span className="block text-sm text-[#62557A]">
           {c.clientType}
           {s.year && ` • ${s.year}`}
         </span>
+        {c.location && <span className="block text-sm text-[#62557A] truncate">{c.location}</span>}
         <span className={`flex items-center gap-1.5 text-sm font-medium ${toneText[s.status.tone]}`}>
           <span aria-hidden className={`w-2 h-2 rounded-full shrink-0 ${toneDot[s.status.tone]}`} />
           <span>{s.status.text}</span>
@@ -2766,17 +3382,56 @@ const ClientRow = memo(function ClientRow({
   );
 });
 
-// מציג עמוד אחד ומוסיף עוד כשמגיעים לסוף, כך שהמהירות לא תלויה בכמות הלקוחות
-const ClientList = memo(function ClientList({
-  clients,
+const CustomerRow = memo(function CustomerRow({ customer: g, onOpen }: { customer: Customer; onOpen: (id: string) => void }) {
+  return (
+    <button
+      type="button"
+      onClick={() => onOpen(g.latest.id)}
+      className="w-full text-right bg-white rounded-2xl p-3 flex items-center gap-3 hover:bg-[#FBFAFD] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#5B2BB5]"
+    >
+      <DateBlock iso={g.latest.eventDate} />
+      <span className="flex-1 min-w-0">
+        <span className="block font-bold truncate">{g.latest.name}</span>
+        {g.contact && (
+          <span className="block text-sm text-[#22103F] truncate">
+            <bdi>{g.contact}</bdi>
+          </span>
+        )}
+        {g.latest.location && <span className="block text-sm text-[#62557A] truncate">{g.latest.location}</span>}
+        <span className="block text-sm text-[#62557A]">
+          {g.count === 1 ? "הצעה אחת" : `${g.count} הצעות`},{" "}
+          {g.closed === 0 ? "אף אחת לא נסגרה" : g.closed === 1 ? "אחת נסגרה" : `${g.closed} נסגרו`}
+        </span>
+      </span>
+      {g.closedTotal > 0 && (
+        <span className="text-left shrink-0">
+          <strong className="block tabular-nums">{money(g.closedTotal)}</strong>
+          <span className="block text-[13px] text-[#62557A]">סה״כ נסגר</span>
+        </span>
+      )}
+    </button>
+  );
+});
+
+interface ListPage {
+  filterKey: string;
+  limit: number;
+  start: number;
+}
+
+// מציג עמוד אחד ומוסיף עוד כשמגיעים לסוף, כך שהמהירות לא תלויה בכמות הלקוחות. הציר קופץ ישר לשנה או לאות
+const SortedList = memo(function SortedList({
+  rows,
+  timeline,
   filterKey,
   pageMemory,
   today,
   onOpen,
 }: {
-  clients: ClientRecord[];
+  rows: ListRow[];
+  timeline: boolean;
   filterKey: string;
-  pageMemory: React.MutableRefObject<{ filterKey: string; limit: number }>; // כדי לחזור מלקוח לאותו מקום ברשימה
+  pageMemory: React.MutableRefObject<ListPage>; // כדי לחזור מלקוח לאותו מקום ברשימה
   today: string;
   onOpen: (id: string) => void;
 }) {
@@ -2785,32 +3440,542 @@ const ClientList = memo(function ClientList({
     pageMemory.current = page;
   }, [page, pageMemory]);
   // סינון חדש חוזר לעמוד הראשון, בלי לבנות מחדש שורות שכבר מוצגות
-  const limit = page.filterKey === filterKey ? page.limit : ROWS_PER_PAGE;
+  const { limit, start } = page.filterKey === filterKey ? page : { limit: ROWS_PER_PAGE, start: 0 };
   const endRef = useRef<HTMLDivElement | null>(null);
-  const hasMore = limit < clients.length;
+  const hasMore = start + limit < rows.length;
 
   useEffect(() => {
     const end = endRef.current;
     if (!hasMore || !end) return;
     const observer = new IntersectionObserver(
-      (entries) => entries[0].isIntersecting && setPage({ filterKey, limit: limit + ROWS_PER_PAGE }),
+      (entries) => entries[0].isIntersecting && setPage({ filterKey, start, limit: limit + ROWS_PER_PAGE }),
       { rootMargin: "400px" },
     );
     observer.observe(end);
     return () => observer.disconnect();
-  }, [hasMore, limit, filterKey]);
+  }, [hasMore, limit, start, filterKey]);
+
+  const { stops, sizes } = useMemo(() => {
+    const stops = new Map<string, { at: number; count: number }>();
+    const sizes = new Map<string, number>();
+    rows.forEach(({ jump, head }, at) => {
+      const stop = stops.get(jump);
+      if (stop) stop.count++;
+      else stops.set(jump, { at, count: 1 });
+      sizes.set(head, (sizes.get(head) ?? 0) + 1);
+    });
+    return { stops: [...stops], sizes };
+  }, [rows]);
+
+  const sections: { head: string; rows: ListRow[] }[] = [];
+  for (const row of rows.slice(start, start + limit)) {
+    const last = sections[sections.length - 1];
+    if (last?.head === row.head) last.rows.push(row);
+    else sections.push({ head: row.head, rows: [row] });
+  }
 
   return (
     <>
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-        {clients.slice(0, limit).map((c) => (
-          <ClientRow key={c.id} client={c} today={today} onOpen={onOpen} />
+      {stops.length > 1 && (
+        <div role="group" aria-label="קפיצה ברשימה" className="flex gap-1.5 overflow-x-auto -mx-4 px-4 pb-1">
+          {stops.map(([label, { at, count }]) => (
+            <button
+              key={label}
+              type="button"
+              aria-pressed={start === at}
+              onClick={() => setPage({ filterKey, limit: ROWS_PER_PAGE, start: at })}
+              className={`${button} shrink-0 min-w-[48px] px-3 flex-col leading-tight ${start === at ? "bg-[#5B2BB5] text-white" : "bg-[#E3DBF0] text-[#2A1052]"}`}
+            >
+              <span className="tabular-nums">{label}</span>
+              <span className="text-[13px] font-normal tabular-nums">{count}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {start > 0 && (
+        <button
+          type="button"
+          onClick={() => setPage({ filterKey, limit: ROWS_PER_PAGE, start: 0 })}
+          className={`${softBtn} w-full`}
+        >
+          חזרה לתחילת הרשימה
+        </button>
+      )}
+      <div className={timeline ? "relative ps-5" : ""}>
+        {timeline && <span aria-hidden className="absolute top-3 bottom-0 start-[5px] w-0.5 rounded-full bg-[#CDBFE4]" />}
+        {sections.map(({ head, rows: list }) => (
+          <section key={head} className="pb-4">
+            <h3 className="relative flex items-baseline gap-2 pb-2 font-bold text-[#2A1052]">
+              {timeline && (
+                <span aria-hidden className="absolute -start-5 top-1.5 w-3 h-3 rounded-full bg-[#5B2BB5] ring-4 ring-[#F3F0F8]" />
+              )}
+              <span className="min-w-0 break-words">{head}</span>
+              <span className="text-sm font-normal text-[#62557A] tabular-nums">{sizes.get(head)}</span>
+            </h3>
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+              {list.map(({ client, customer }) =>
+                customer ? (
+                  <CustomerRow key={client.id} customer={customer} onOpen={onOpen} />
+                ) : (
+                  <ClientRow key={client.id} client={client} today={today} onOpen={onOpen} />
+                ),
+              )}
+            </div>
+          </section>
         ))}
       </div>
       {hasMore && <div ref={endRef} className="h-12" />}
     </>
   );
 });
+
+/* ---------- חיבורים בין לקוחות: מוצגים עד שמאשרים או מבטלים ---------- */
+
+type AnswerRelation = (s: Suggestion, answer: Relation["answer"]) => void;
+const sideText = (c: ClientRecord) =>
+  [c.phone ? showPhone(c.phone) : c.email, c.location, c.eventDate && showDate(c.eventDate)].filter(Boolean).join(" • ");
+
+// הסבר קצר מעל כל דבר חדש: מה רואים ומאיפה זה הגיע. אחרי "הבנתי" הוא נשאר רק בעיגול ההסבר
+const INTRO_SEEN = "bizmanage-intro-seen";
+function Intro({ id }: { id: IntroKey }) {
+  const [hidden, setHidden] = useState(() => readLocal<string[]>(INTRO_SEEN, []).includes(id));
+  if (hidden) return null;
+  return (
+    <div className="bg-[#F3F0F8] rounded-xl p-3 text-[15px] space-y-1">
+      <p>
+        <strong>מה רואים:</strong> {INTRO[id].see}
+      </p>
+      <p>
+        <strong>מאיפה המידע:</strong> {INTRO[id].from}
+      </p>
+      <button
+        type="button"
+        onClick={() => {
+          writeLocal(INTRO_SEEN, [...readLocal<string[]>(INTRO_SEEN, []), id]);
+          setHidden(true);
+        }}
+        className={`${button} text-[#2A1052] underline underline-offset-4 -my-1`}
+      >
+        הבנתי
+      </button>
+    </div>
+  );
+}
+
+function SuggestionCard({
+  suggestion: s,
+  from,
+  onAnswer,
+  onOpen,
+}: {
+  suggestion: Suggestion;
+  from?: ClientRecord[]; // כשמוצג בתוך לקוח, מספיק להראות את הצד השני
+  onAnswer: AnswerRelation;
+  onOpen: (id: string) => void;
+}) {
+  const sides = from ? [from.some((c) => c.id === s.a.id) ? s.b : s.a] : [s.a, s.b];
+  return (
+    <li className="bg-[#FFF3C4] rounded-xl p-3 space-y-2">
+      <p className="font-semibold">{s.kind === "family" ? "אולי קרובי משפחה" : "אולי אותו לקוח"}</p>
+      {sides.map((c) => (
+        <button key={c.id} type="button" onClick={() => onOpen(c.id)} className="block w-full min-h-[44px] text-right">
+          <span className="block font-bold underline underline-offset-4 decoration-[#C9B36A]">{c.name}</span>
+          <span className="block text-sm text-[#4B3E63]">{sideText(c)}</span>
+        </button>
+      ))}
+      <p className="text-sm text-[#4B3E63]">{s.reason}</p>
+      <div className="grid grid-cols-2 gap-2">
+        <button type="button" onClick={() => onAnswer(s, "yes")} className={darkBtn}>
+          {s.kind === "family" ? "אשר קשר" : "אותו לקוח"}
+        </button>
+        <button type="button" onClick={() => onAnswer(s, "no")} className={`${button} bg-white text-[#2A1052]`}>
+          אין קשר
+        </button>
+      </div>
+    </li>
+  );
+}
+
+function SuggestionsCard({
+  suggestions,
+  onAnswer,
+  onOpen,
+}: {
+  suggestions: Suggestion[];
+  onAnswer: AnswerRelation;
+  onOpen: (id: string) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(10);
+  if (suggestions.length === 0) return null;
+  return (
+    <section className={cardClass}>
+      <div className="flex items-center justify-between gap-2">
+        <p className="font-bold">{suggestions.length === 1 ? "חיבור אפשרי אחד" : `${suggestions.length} חיבורים אפשריים`}</p>
+        <div className="flex items-center">
+          <HelpButton topic="links" />
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={softBtn}>
+            {open ? "הסתר" : "הצג"}
+          </button>
+        </div>
+      </div>
+      {open && <Intro id="links" />}
+      {open && (
+        <ul className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
+          {suggestions.slice(0, limit).map((s) => (
+            <SuggestionCard key={`${s.a.id}-${s.b.id}`} suggestion={s} onAnswer={onAnswer} onOpen={onOpen} />
+          ))}
+        </ul>
+      )}
+      {open && suggestions.length > limit && (
+        <button type="button" onClick={() => setLimit(limit + 20)} className={`${softBtn} w-full`}>
+          הצג עוד
+        </button>
+      )}
+    </section>
+  );
+}
+
+// בתוך לקוח: קרובים שאושרו, חיבורים שמחכים, ואיחודים שאפשר לבטל
+function RelationsBox({
+  client,
+  map,
+  onAnswer,
+  onRemove,
+  onOpen,
+}: {
+  client: ClientRecord;
+  map: CustomerMap;
+  onAnswer: AnswerRelation;
+  onRemove: (relation: Relation) => void;
+  onOpen: (id: string) => void;
+}) {
+  const group = map.groupOf.get(client.id) ?? -1;
+  const mine = (c: ClientRecord) => map.groupOf.get(c.id) === group;
+  const waiting = map.suggestions.filter((s) => mine(s.a) || mine(s.b));
+  const family = map.family.filter((f) => f.a === group || f.b === group);
+  const joined = map.joined.filter((j) => j.group === group);
+  if (waiting.length + family.length + joined.length === 0) return null;
+  return (
+    <section className={`${cardClass} md:col-span-2`}>
+      <TitleWithHelp topic="links">קשרים</TitleWithHelp>
+      <Intro id="links" />
+      <ul className="space-y-2.5">
+        {family.map(({ a, b, relation }) => {
+          const other = map.groups[a === group ? b : a][0];
+          return (
+            <li key={`${relation.a}-${relation.b}`} className="flex items-center justify-between gap-2">
+              <button type="button" onClick={() => onOpen(other.id)} className="min-h-[44px] min-w-0 text-right">
+                <span className="block text-sm text-[#62557A]">קרובי משפחה</span>
+                <span className="block font-bold underline underline-offset-4">{other.name}</span>
+              </button>
+              <ConfirmButton label="נתק" confirmLabel="לנתק?" onConfirm={() => onRemove(relation)} />
+            </li>
+          );
+        })}
+        {joined.map(({ relation }) => (
+          <li key={`${relation.a}-${relation.b}`} className="flex items-center justify-between gap-2">
+            <span>אוחד משני לקוחות באישור שלך</span>
+            <ConfirmButton label="הפרד" confirmLabel="להפריד?" onConfirm={() => onRemove(relation)} />
+          </li>
+        ))}
+        {waiting.map((s) => (
+          <SuggestionCard
+            key={`${s.a.id}-${s.b.id}`}
+            suggestion={s}
+            from={map.groups[group]}
+            onAnswer={onAnswer}
+            onOpen={onOpen}
+          />
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+// "חשבונית 77.docx" מתהפך בתצוגה בעברית, ולכן הסיומת בסוגריים
+const showFileName = (name: string) => name.replace(/\.([a-z0-9]{2,5})$/i, " ($1)");
+
+interface UnknownAnswer {
+  name: string;
+  contact: string;
+  eventDate: string;
+  location: string;
+  price: number;
+  about: string;
+}
+
+function UnknownItem({
+  file: f,
+  onOpen,
+  onAssign,
+  onRemove,
+}: {
+  file: UnknownFile;
+  onOpen: (f: UnknownFile) => void;
+  onAssign: (f: UnknownFile, answer: UnknownAnswer) => void;
+  onRemove: (f: UnknownFile) => void;
+}) {
+  const [asking, setAsking] = useState(false);
+  const [answer, setAnswer] = useState<UnknownAnswer>({
+    name: f.guess.name ?? "",
+    contact: f.guess.phone ? showPhone(f.guess.phone) : (f.guess.email ?? ""),
+    eventDate: f.guess.eventDate ?? "",
+    location: f.guess.location ?? "",
+    price: f.guess.fixedTotal ?? 0,
+    about: "",
+  });
+  const set = (patch: Partial<UnknownAnswer>) => setAnswer((prev) => ({ ...prev, ...patch }));
+  return (
+    <li className="bg-[#FFF3C4] rounded-xl p-3 space-y-2">
+      <p className="font-bold break-words">{showFileName(f.name)}</p>
+      {f.folder && <p className="text-sm text-[#4B3E63] break-words">תיקייה: {f.folder.replace(/\//g, " / ")}</p>}
+      <p className="text-sm text-[#4B3E63]">{f.reason}</p>
+      {asking ? (
+        <form
+          className="space-y-2.5"
+          onSubmit={(e) => {
+            e.preventDefault();
+            onAssign(f, answer);
+          }}
+        >
+          <Field label="שם הלקוח (חובה)">
+            <input
+              required
+              list="known-customers"
+              value={answer.name}
+              onChange={(e) => set({ name: e.target.value })}
+              className={fieldClass}
+            />
+          </Field>
+          <Field label="טלפון או מייל">
+            <input dir="ltr" value={answer.contact} onChange={(e) => set({ contact: e.target.value })} className={fieldClass} />
+          </Field>
+          <div className="grid grid-cols-2 gap-2.5">
+            <Field label="תאריך האירוע">
+              <input
+                type="date"
+                value={answer.eventDate}
+                onChange={(e) => set({ eventDate: e.target.value })}
+                className={fieldClass}
+              />
+            </Field>
+            <NumberField label="מחיר סופי (₪)" value={answer.price} onChange={(price) => set({ price })} />
+          </div>
+          <Field label="מיקום">
+            <input value={answer.location} onChange={(e) => set({ location: e.target.value })} className={fieldClass} />
+          </Field>
+          <Field label="איך זה קשור ללקוח?">
+            <input
+              value={answer.about}
+              onChange={(e) => set({ about: e.target.value })}
+              placeholder="למשל: חוזה, רשימת אלבומים"
+              className={fieldClass}
+            />
+          </Field>
+          <div className="flex gap-2">
+            <button type="submit" className={`${darkBtn} flex-1`}>
+              שמור אצל הלקוח
+            </button>
+            <button type="button" onClick={() => setAsking(false)} className={`${button} bg-white text-[#2A1052]`}>
+              חזרה
+            </button>
+          </div>
+        </form>
+      ) : (
+        <div className="flex flex-wrap gap-2">
+          {f.fileId && (
+            <>
+              <button type="button" onClick={() => onOpen(f)} className={`${button} bg-white text-[#2A1052]`}>
+                פתח את הקובץ
+              </button>
+              <button type="button" onClick={() => setAsking(true)} className={darkBtn}>
+                שייך ללקוח
+              </button>
+            </>
+          )}
+          <ConfirmButton
+            label={f.fileId ? "לא שייך" : "הבנתי"}
+            confirmLabel={f.fileId ? "למחוק מהאפליקציה?" : "להסיר מהרשימה?"}
+            onConfirm={() => onRemove(f)}
+          />
+        </div>
+      )}
+    </li>
+  );
+}
+
+// דפים שלא נכנסו ללקוחות. כל אחד מחכה להחלטה: שייך ללקוח, או לא
+function UnknownCard({
+  files,
+  names,
+  onOpen,
+  onAssign,
+  onRemove,
+}: {
+  files: UnknownFile[];
+  names: string[];
+  onOpen: (f: UnknownFile) => void;
+  onAssign: (f: UnknownFile, answer: UnknownAnswer) => void;
+  onRemove: (files: UnknownFile[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [limit, setLimit] = useState(10);
+  if (files.length === 0) return null;
+  return (
+    <section id="unknown-files" className={`${cardClass} ring-2 ring-[#FFD24A]`}>
+      <div className="flex items-center justify-between gap-2">
+        <p className="font-bold">{files.length === 1 ? "דף אחד לא זוהה" : `${files.length} דפים לא זוהו`}</p>
+        <div className="flex items-center">
+          <HelpButton topic="unknown" />
+          <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className={softBtn}>
+            {open ? "הסתר" : "בדוק"}
+          </button>
+        </div>
+      </div>
+      {open && (
+        <>
+          <Intro id="unknown" />
+          <datalist id="known-customers">
+            {names.map((name) => (
+              <option key={name} value={name} />
+            ))}
+          </datalist>
+          <ul className="grid grid-cols-1 gap-2.5 md:grid-cols-2 items-start">
+            {files.slice(0, limit).map((f) => (
+              <UnknownItem key={f.id} file={f} onOpen={onOpen} onAssign={onAssign} onRemove={(one) => onRemove([one])} />
+            ))}
+          </ul>
+          <div className="flex flex-wrap gap-2">
+            {files.length > limit && (
+              <button type="button" onClick={() => setLimit(limit + 20)} className={softBtn}>
+                הצג עוד
+              </button>
+            )}
+            {files.length > 1 && (
+              <ConfirmButton
+                label="אף אחד לא שייך"
+                confirmLabel={`למחוק את כל ה־${files.length}?`}
+                onConfirm={() => onRemove(files)}
+              />
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+function BulkCard({
+  bulk: b,
+  links,
+  onPause,
+  onResume,
+  onCancel,
+  onClose,
+  onShowChecks,
+}: {
+  bulk: BulkState;
+  links: number;
+  onPause: () => void;
+  onResume: () => void;
+  onCancel: () => void;
+  onClose: () => void;
+  onShowChecks: () => void;
+}) {
+  const number = (n: number) => n.toLocaleString("he-IL");
+  const files = (n: number) => (n === 1 ? "קובץ אחד" : `${number(n)} קבצים`);
+  const now = b.phase === "copy" ? b.copied : b.done;
+  const working = b.phase === "copy" || b.phase === "read";
+  return (
+    <section role="status" className={`${cardClass} ring-2 ring-[#5B2BB5]`}>
+      <p className="font-bold text-lg">
+        {b.phase === "copy" && (b.total ? `שומר בטלפון ${number(now)} מתוך ${number(b.total)}` : "פותח את הקבצים…")}
+        {b.phase === "read" && `קורא ${number(Math.min(now + 1, b.total))} מתוך ${number(b.total)}`}
+        {b.phase === "paused" && `נשארו ${files(Math.max(0, b.total - b.done))} לקרוא`}
+        {b.phase === "done" && (b.added === 1 ? "נכנסה הצעה אחת" : `נכנסו ${number(b.added)} הצעות`)}
+      </p>
+      {b.phase !== "done" && b.total > 0 && (
+        <div className="h-2 rounded-full bg-[#ECE7F5] overflow-hidden">
+          <div className="h-full bg-[#5B2BB5]" style={{ width: `${(now / b.total) * 100}%` }} />
+        </div>
+      )}
+      {b.phase === "done" && b.resumed && <p className="text-[15px]">מאז שהאפליקציה נפתחה. מה שנקרא קודם כבר היה כאן.</p>}
+      {b.note && <p className="text-[15px] font-semibold text-[#B3202A]">{b.note}</p>}
+      <Intro id="bulk" />
+      {working && (
+        <p className="text-[15px] text-[#62557A]">
+          {b.phase === "copy" ? "לא לסגור את האפליקציה בשלב הזה." : "אפשר להמשיך לעבוד. אם סוגרים, הקריאה ממשיכה בפתיחה הבאה."}
+        </p>
+      )}
+      {!working && (
+        <ul className="text-[15px] text-[#4B3E63] space-y-1">
+          {b.skipped > 0 && <li>{files(b.skipped)} כבר היו כאן, ולא נכנסו שוב</li>}
+          {b.failed > 0 && <li>{files(b.failed)} לא נפתחו או לא מתאימים</li>}
+          {b.unknown > 0 && (
+            <li>
+              {b.unknown === 1 ? "דף אחד לא זוהה ולא נכנס" : `${number(b.unknown)} דפים לא זוהו ולא נכנסו`}. הרשימה ב״לקוחות״
+            </li>
+          )}
+          {b.phase === "done" && b.checks > 0 && <li>{b.checks === 1 ? "הצעה אחת" : `${number(b.checks)} הצעות`} כדאי לבדוק</li>}
+          {b.phase === "done" && links > 0 && (
+            <li>{links === 1 ? "חיבור אפשרי אחד מחכה" : `${number(links)} חיבורים אפשריים מחכים`} לאישור</li>
+          )}
+        </ul>
+      )}
+      <div className="flex flex-wrap gap-2">
+        {b.phase === "read" && (
+          <button type="button" onClick={onPause} className={softBtn}>
+            עצור
+          </button>
+        )}
+        {b.phase === "paused" && (
+          <>
+            <button type="button" onClick={onResume} className={darkBtn}>
+              המשך
+            </button>
+            <ConfirmButton label="ותר על השאר" confirmLabel="לוותר על מה שלא נקרא?" onConfirm={onCancel} />
+          </>
+        )}
+        {b.phase === "done" && (
+          <>
+            {b.checks > 0 && (
+              <button type="button" onClick={onShowChecks} className={darkBtn}>
+                הצג מה לבדוק
+              </button>
+            )}
+            <button type="button" onClick={onClose} className={softBtn}>
+              סגור
+            </button>
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+// הטקסט של הצעה מיבוא גדול נשמר בנפרד, ונטען רק כשפותחים אותו
+function FileText({ client: c }: { client: ClientRecord }) {
+  const [stored, setStored] = useState("");
+  if (!c.importedText && !c.textStored) return null;
+  return (
+    <details
+      className="text-[15px]"
+      onToggle={(e) => {
+        if (!e.currentTarget.open || !c.textStored || stored) return;
+        readText(c.id).then(
+          (text) => setStored(text ?? "הטקסט לא נמצא במכשיר הזה"),
+          () => setStored("לא ניתן לקרוא את הטקסט"),
+        );
+      }}
+    >
+      <summary className="cursor-pointer min-h-[44px] flex items-center text-[#2A1052] font-semibold">
+        מה כתוב בקובץ המקורי
+      </summary>
+      <p className="whitespace-pre-wrap text-[#4B3E63] leading-relaxed">{c.importedText || stored}</p>
+    </details>
+  );
+}
 
 function TodayScreen({
   clients,
@@ -3358,7 +4523,7 @@ function ImportReview({
       <div className="max-w-3xl mx-auto p-4 space-y-4">
         <div>
           <div className="flex items-center gap-1">
-            <h2 className="font-bold text-2xl">נקראו {items.length} קבצים</h2>
+            <h2 className="font-bold text-2xl">{items.length === 1 ? "נקרא קובץ אחד" : `נקראו ${items.length} קבצים`}</h2>
             <HelpButton topic="review" />
           </div>
           <p className="text-[15px] text-[#62557A]">כדאי לעבור על הפרטים ולסמן מה נסגר. אפשר לסמן גם אחר כך, מתוך כרטיס הלקוח.</p>
@@ -3517,7 +4682,7 @@ function ImportReview({
           )}
           <div className="flex gap-2">
             <button type="button" disabled={items.length === 0 || unnamed > 0} onClick={onSave} className={`${darkBtn} flex-1`}>
-              הוסף {items.length} הצעות להיסטוריה
+              {items.length === 1 ? "הוסף להיסטוריה" : `הוסף ${items.length} הצעות להיסטוריה`}
             </button>
             <ConfirmButton label="ביטול" confirmLabel="לוותר על הכול?" onConfirm={onCancel} />
           </div>
@@ -3608,42 +4773,6 @@ function HistoryBox({
     </section>
   );
 }
-
-const CustomerList = memo(function CustomerList({ customers, onOpen }: { customers: Customer[]; onOpen: (id: string) => void }) {
-  const [limit, setLimit] = useState(ROWS_PER_PAGE * 2);
-  return (
-    <>
-      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-        {customers.slice(0, limit).map((g) => (
-          <button
-            key={g.latest.id}
-            type="button"
-            onClick={() => onOpen(g.latest.id)}
-            className="w-full text-right bg-white rounded-2xl p-4 flex items-center justify-between gap-3 hover:bg-[#FBFAFD]"
-          >
-            <span className="min-w-0">
-              <span className="block font-bold truncate">{g.latest.name}</span>
-              <span className="block text-sm text-[#62557A]">
-                {g.count === 1 ? "הצעה אחת" : `${g.count} הצעות`},{" "}
-                {g.closed === 0 ? "אף אחת לא נסגרה" : g.closed === 1 ? "אחת נסגרה" : `${g.closed} נסגרו`}
-              </span>
-              <span className="block text-sm text-[#62557A]">אחרונה: {showDate(dealDate(g.latest))}</span>
-            </span>
-            <span className="text-left shrink-0">
-              <strong className="block tabular-nums">{money(g.closedTotal)}</strong>
-              <span className="block text-[13px] text-[#62557A]">סה״כ נסגר</span>
-            </span>
-          </button>
-        ))}
-      </div>
-      {limit < customers.length && (
-        <button type="button" onClick={() => setLimit((n) => n + ROWS_PER_PAGE * 2)} className={`${softBtn} w-full`}>
-          הצג עוד
-        </button>
-      )}
-    </>
-  );
-});
 
 function PaymentsBox({
   client: c,
@@ -3965,6 +5094,12 @@ const buildQuote = (c: ClientRecord, ending: string) => {
   lines.push(`• סה״כ לתשלום: ${money(getTotal(c))} כולל מע״מ`, "", fillTemplate(ending, c));
   return lines.join("\n");
 };
+const quoteMessage = (c: ClientRecord, ending: string, notes: string, title = "שליחת הצעת מחיר"): OutgoingMessage => ({
+  title,
+  phone: c.phone,
+  text: buildQuote(c, ending),
+  pdf: quotePdf(c, notes),
+});
 
 function ClientScreen({
   client: c,
@@ -3980,6 +5115,8 @@ function ClientScreen({
   onBack,
   onDelete,
   onOpenFile,
+  onShareFile,
+  relations,
   showToast,
 }: {
   client: ClientRecord;
@@ -3995,9 +5132,12 @@ function ClientScreen({
   onBack: () => void;
   onDelete: () => void;
   onOpenFile: () => void;
+  onShareFile: () => void;
+  relations: React.ReactNode;
   showToast: (msg: string) => void;
 }) {
   const s = summarize(c, today);
+  const isOriginal = c.sourceFile !== "" && c.fileId !== ""; // הצעה ישנה נשלחת בדיוק כמו שהיא
   return (
     <>
       <header className="bg-[#2A1052] text-white">
@@ -4030,6 +5170,24 @@ function ClientScreen({
       </header>
 
       <main className="max-w-5xl mx-auto px-4 py-5 grid grid-cols-1 gap-4 md:grid-cols-2 items-start">
+        {c.importNote && (
+          <div className="bg-[#FFF3C4] rounded-2xl p-4 space-y-2 md:col-span-2">
+            <p>
+              <strong>כדאי לבדוק.</strong> {c.importNote}
+            </p>
+            <p className="text-sm text-[#4B3E63]">
+              ההערה נכתבה בזמן קריאת הקובץ {showFileName(c.sourceFile)}. משווים לקובץ המקורי שלמטה.
+            </p>
+            <div className="flex gap-2">
+              <button type="button" onClick={() => onUpdate({ importNote: "" })} className={darkBtn}>
+                בדקתי, תקין
+              </button>
+              <button type="button" onClick={onEdit} className={softBtn}>
+                תקן
+              </button>
+            </div>
+          </div>
+        )}
         <section className={cardClass}>
           <div className="flex flex-wrap items-center justify-between gap-x-2">
             <TitleWithHelp topic="quote">הצעת המחיר</TitleWithHelp>
@@ -4093,17 +5251,10 @@ function ClientScreen({
           <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
-              onClick={() =>
-                onSend({
-                  title: "שליחת הצעת מחיר",
-                  phone: c.phone,
-                  text: buildQuote(c, templates.quote),
-                  pdf: quotePdf(c, templates.quoteNotes),
-                })
-              }
+              onClick={() => (isOriginal ? onShareFile() : onSend(quoteMessage(c, templates.quote, templates.quoteNotes)))}
               className={darkBtn}
             >
-              שלח הצעה
+              {isOriginal ? "שלח את ההצעה המקורית" : "שלח הצעה"}
             </button>
             <button
               type="button"
@@ -4120,14 +5271,13 @@ function ClientScreen({
               שלח חוזה
             </button>
           </div>
-          {c.importedText && (
-            <details className="text-[15px]">
-              <summary className="cursor-pointer min-h-[44px] flex items-center text-[#2A1052] font-semibold">
-                מה כתוב בקובץ המקורי
-              </summary>
-              <p className="whitespace-pre-wrap text-[#4B3E63] leading-relaxed">{c.importedText}</p>
-            </details>
+          {c.sourceFile && (
+            <p className="text-sm text-[#62557A] break-words">
+              מאיפה המידע: נקרא מהקובץ {showFileName(c.sourceFile)}
+              {c.folder && `, בתיקייה ${c.folder.replace(/\//g, " / ")}`}. מה ששונה כאן ביד לא משנה את הקובץ.
+            </p>
           )}
+          <FileText client={c} />
           {c.fileId && (
             <button type="button" onClick={onOpenFile} className={`${softBtn} w-full`}>
               הורד את הקובץ המקורי
@@ -4135,6 +5285,7 @@ function ClientScreen({
           )}
         </section>
         <HistoryBox client={c} history={history} today={today} onOpen={onOpen} onNewQuote={onNewQuote} />
+        {relations}
         <PaymentsBox client={c} onUpdate={onUpdate} onSend={onSend} showToast={showToast} />
         {c.result === "" && (
           <>
@@ -4204,11 +5355,17 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   const [searchQuery, setSearchQuery] = useState("");
   const [typeFilter, setTypeFilter] = useState<TypeView>("הכל");
   const [yearFilter, setYearFilter] = useState("הכל");
-  const [stageFilter, setStageFilter] = useState<"all" | "late" | Stage>("all");
+  const [stageFilter, setStageFilter] = useState<"all" | "late" | "check" | Stage>("all");
   const [form, setForm] = useState<{ client: ClientRecord; isNew: boolean } | null>(null);
   const [importItems, setImportItems] = useState<ImportItem[] | null>(null);
+  const [existing, setExisting] = useState(false); // חלון "לקוח קיים"
   const [importProgress, setImportProgress] = useState<{ done: number; total: number } | null>(null);
   const [listMode, setListMode] = useState<"deals" | "customers">("deals");
+  const [sort, setSort] = useState<ListSort>(() => readLocal("bizmanage-sort", { by: "date", oldFirst: false }));
+  const sortBy = (next: ListSort) => {
+    writeLocal("bizmanage-sort", next);
+    setSort(next);
+  };
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const [pendingFile, setPendingFile] = useState<PendingFile | null>(null);
@@ -4263,7 +5420,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   const saveNow = useCallback(() => {
     if (savedData.current === latest.current) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(latest.current));
+      localStorage.setItem(STORAGE_KEY, packData(latest.current));
       savedData.current = latest.current;
       setSaveFailed(false);
     } catch {
@@ -4301,6 +5458,41 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     };
   }, [saveNow]);
 
+  // הצעות מיבוא גדול נכנסות בקבוצות. הקובץ יוצא מהתור רק אחרי שהנתונים שלו באמת נשמרו
+  const addResults = async (records: ClientRecord[], unknown: UnknownFile[]) => {
+    setData((prev) => ({
+      ...prev,
+      clients: [...records, ...prev.clients],
+      unknownFiles: [...prev.unknownFiles, ...unknown],
+    }));
+    const entered = () =>
+      records.length > 0 ? latest.current.clients.includes(records[0]) : latest.current.unknownFiles.includes(unknown[0]);
+    for (let i = 0; i < 200 && !entered(); i++) await new Promise((r) => setTimeout(r, 20));
+    saveNow();
+    return savedData.current === latest.current;
+  };
+  const bulk = useBulkImport(latest, addResults);
+
+  // קובץ שהגיע ב״שיתוף״ מוואטסאפ: sw.js שמר אותו בטלפון, וכאן הוא נכנס לבד ל״לקוח קיים״
+  const receive = useRef<(files: File[]) => Promise<void>>(async () => undefined);
+  useEffect(() => {
+    if (!/[?&]shared=/.test(location.search)) return;
+    const failed = /shared=failed/.test(location.search);
+    history.replaceState(null, "", location.pathname);
+    if (failed) return showToast("הקובץ לא הגיע. אפשר לשמור אותו בטלפון ולבחור ב״לקוח קיים״");
+    void (async () => {
+      const keys = (await fileStore("readonly", (s) => s.getAllKeys())).map(String).filter((k) => k.startsWith(SHARED));
+      const files: File[] = [];
+      for (const key of keys) {
+        const file = (await readFile(key)) as File | undefined;
+        if (file) files.push(file);
+      }
+      if (files.length === 0) return;
+      await receive.current(files);
+      for (const key of keys) deleteFile(key);
+    })().catch(() => showToast("הקובץ לא נפתח. אפשר לבחור אותו ב״לקוח קיים״"));
+  }, [showToast]);
+
   // גיבוי יומי: המצב של הבוקר, לפני השינויים של היום
   useEffect(() => {
     if (latest.current.clients.length + latest.current.expenses.length === 0) return;
@@ -4337,16 +5529,19 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   }, [saveNow]);
 
   // כפתור החזרה של הטלפון סוגר את החלון העליון במקום לצאת מהאפליקציה
-  const layers = useRef({ message: false, form: false, client: false, review: false, help: false });
+  const layers = useRef({ message: false, form: false, client: false, review: false, help: false, existing: false });
   const backGuard = useRef(false);
-  const anyLayer = message !== null || form !== null || openId !== null || importItems !== null || help !== null;
+  const anyLayer = message !== null || form !== null || openId !== null || importItems !== null || help !== null || existing;
   useEffect(() => {
     busy.current =
+      existing ||
       help !== null ||
       message !== null ||
       form !== null ||
       importItems !== null ||
       importProgress !== null ||
+      bulk.bulk?.phase === "copy" ||
+      bulk.bulk?.phase === "read" ||
       restoreCandidate !== null ||
       pendingFile !== null ||
       expenseVendor + expenseAmount !== "";
@@ -4361,6 +5556,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       client: openId !== null,
       review: importItems !== null,
       help: help !== null,
+      existing,
     };
     if (!anyLayer || backGuard.current) return;
     try {
@@ -4369,10 +5565,11 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     } catch {
       /* דפדפן שחוסם היסטוריה: כפתורי הסגירה במסך ממשיכים לעבוד */
     }
-  }, [message, form, openId, importItems, help, anyLayer]);
+  }, [message, form, openId, importItems, help, existing, anyLayer]);
   useEffect(() => {
     const closeTop = () => {
       if (layers.current.help) setHelp(null);
+      else if (layers.current.existing) setExisting(false);
       else if (layers.current.message) setMessage(null);
       else if (layers.current.form) setForm(null);
       else if (layers.current.client) setOpenId(null);
@@ -4399,7 +5596,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     };
   }, []);
 
-  const listPage = useRef({ filterKey: "", limit: ROWS_PER_PAGE });
+  const listPage = useRef<ListPage>({ filterKey: "", limit: ROWS_PER_PAGE, start: 0 });
   const listScroll = useRef(0);
   const openClient = useCallback((id: string) => {
     listScroll.current = window.scrollY;
@@ -4428,7 +5625,9 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     const isNew = form.isNew;
     setData((prev) => ({
       ...prev,
-      clients: isNew ? [record, ...prev.clients] : prev.clients.map((c) => (c.id === record.id ? record : c)),
+      clients: isNew
+        ? [record, ...prev.clients]
+        : prev.clients.map((c) => (c.id === record.id ? { ...record, importNote: "" } : c)),
     }));
     removeDraft(record.id);
     setForm(null);
@@ -4446,10 +5645,20 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     else setForm({ client: c, isNew: false });
   };
 
-  const pickOldQuotes = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const pickOldQuotes = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files ?? []);
     e.target.value = "";
+    void readOldQuotes(files);
+  };
+  const readOldQuotes = async (files: File[]) => {
     if (files.length === 0) return;
+    if (files.length >= BULK_FROM || files.some(isZip) || (bulk.bulk && bulk.bulk.phase !== "done")) {
+      setListMode("customers");
+      goToTab("clients");
+      setOpenId(null);
+      await bulk.add(files);
+      return;
+    }
     setImportProgress({ done: 0, total: files.length });
     const items = await readImportFiles(files, clients, data.businesses, (done) =>
       setImportProgress({ done, total: files.length }),
@@ -4457,6 +5666,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     setImportProgress(null);
     setImportItems(items);
   };
+  receive.current = readOldQuotes;
 
   const saveImport = async () => {
     if (!importItems) return;
@@ -4474,10 +5684,15 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     setData((prev) => ({ ...prev, clients: [...records, ...prev.clients] }));
     setImportItems(null);
     setListMode("customers");
+    if (records.length === 1) {
+      openClient(records[0].id);
+    }
     showToast(
       unsaved
         ? `נוספו ${records.length} הצעות, אבל ${unsaved} קבצים מקוריים לא נשמרו במכשיר`
-        : `נוספו ${records.length} הצעות להיסטוריה`,
+        : records.length === 1
+          ? "ההצעה נוספה להיסטוריה של הלקוח"
+          : `נוספו ${records.length} הצעות להיסטוריה`,
     );
   };
 
@@ -4519,6 +5734,17 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       const blob = await readFile(fileId);
       if (blob) await saveAs(blob, name);
       else showToast("הקובץ לא נמצא במכשיר הזה");
+    } catch {
+      showToast("לא ניתן לפתוח את הקובץ");
+    }
+  };
+
+  const shareOriginal = async (c: ClientRecord) => {
+    try {
+      const blob = await readFile(c.fileId);
+      if (!blob) return showToast("הקובץ לא נמצא במכשיר הזה");
+      const result = await shareFiles([new File([blob], c.sourceFile, { type: blob.type || typeOf(c.sourceFile) })]);
+      if (result === "unavailable" && (await saveAs(blob, c.sourceFile))) showToast("הקובץ ירד. מצרפים אותו בוואטסאפ");
     } catch {
       showToast("לא ניתן לפתוח את הקובץ");
     }
@@ -4591,9 +5817,20 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     try {
       const files: Record<string, string> = {};
       let missing = 0;
-      for (const { fileId } of [...clients, ...expenses]) {
+      let heavy = 0; // הצעות ישנות מעבר לגודל הזה נשארות רק בטלפון. קובץ של מאות מגה לא היה נפתח
+      let room = 60e6;
+      const withText = clients.filter((c) => c.textStored);
+      for (const c of withText) {
+        const text = await readText(c.id);
+        if (text) files[textKey(c.id)] = text;
+      }
+      for (const { fileId } of [...expenses, ...clients]) {
         if (!fileId) continue;
         const blob = await readFile(fileId);
+        if (blob && (room -= blob.size) < 0) {
+          heavy++;
+          continue;
+        }
         if (blob) files[fileId] = await blobToDataUrl(blob);
         else missing++;
       }
@@ -4605,7 +5842,9 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         writeLocal("bizmanage-last-backup", todayIso());
         setExternalBackup(todayIso());
       }
-      if (done) showToast(missing ? `הגיבוי ירד, אבל ${missing} קבצים לא נמצאו במכשיר` : "קובץ הגיבוי ירד. שמרי אותו בדרייב");
+      if (done && heavy) showToast(`הגיבוי ירד עם כל הפרטים. ${heavy} קבצים מקוריים לא נכנסו אליו ונשארים רק בטלפון`);
+      else if (done)
+        showToast(missing ? `הגיבוי ירד, אבל ${missing} קבצים לא נמצאו במכשיר` : "קובץ הגיבוי ירד. שמרי אותו בדרייב");
     } catch {
       showToast("יצירת הגיבוי נכשלה");
     }
@@ -4628,8 +5867,8 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     if (!restoreCandidate) return;
     try {
       for (const [id, url] of Object.entries(restoreCandidate.files)) {
-        const blob = dataUrlToBlob(url);
-        await fileStore("readwrite", (s) => s.put(blob, id));
+        const value = id.startsWith("text-") ? url : dataUrlToBlob(url);
+        await fileStore("readwrite", (s) => s.put(value, id));
       }
       setData(restoreCandidate.data);
       setRestoreCandidate(null);
@@ -4712,30 +5951,86 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
     [clients, expenses, showList, showReport],
   );
 
-  // המיון תלוי רק בלקוחות, ולכן לא חוזר על עצמו בכל אות בחיפוש
-  const sortedClients = useMemo(() => {
-    if (!showList) return [];
-    const key = (c: ClientRecord) => c.eventDate || "9999";
-    return [...clients].sort((a, b) => (key(a) < key(b) ? 1 : key(a) > key(b) ? -1 : 0));
-  }, [clients, showList]);
-
   const bothTypes = useMemo(() => {
     const words = searchQuery.toLowerCase().split(/\s+/).filter(Boolean);
-    return sortedClients.filter((c) => {
+    if (!showList) return [];
+    return clients.filter((c) => {
       const s = summarize(c, today);
       return (
-        (stageFilter === "all" || (stageFilter === "late" ? s.overdue : s.stage === stageFilter)) &&
+        (stageFilter === "all" ||
+          (stageFilter === "late" ? s.overdue : stageFilter === "check" ? c.importNote !== "" : s.stage === stageFilter)) &&
         (yearFilter === "הכל" || s.year === yearFilter) &&
         words.every((w) => s.searchText.includes(w))
       );
     });
-  }, [sortedClients, searchQuery, stageFilter, yearFilter, today]);
+  }, [clients, showList, searchQuery, stageFilter, yearFilter, today]);
   const filteredClients = useMemo(
     () => (typeFilter === "הכל" ? bothTypes : bothTypes.filter((c) => c.clientType === typeFilter)),
     [bothTypes, typeFilter],
   );
 
-  const customers = useMemo(() => (listMode === "customers" ? groupCustomers(filteredClients) : []), [filteredClients, listMode]);
+  const needsMap = showList || openedClient !== undefined || bulk.bulk?.phase === "done";
+  const customerMap = useMemo(
+    () => mapCustomers(needsMap ? clients : [], data.relations, normalizePhone),
+    [clients, data.relations, needsMap],
+  );
+  const listRows = useMemo(
+    () =>
+      sortRows(
+        listMode === "customers"
+          ? listCustomers(filteredClients, customerMap).map((customer) => ({ client: customer.latest, customer }))
+          : filteredClients.map((client) => ({ client })),
+        sort,
+      ),
+    [filteredClients, customerMap, listMode, sort],
+  );
+  const hasFolders = useMemo(() => clients.some((c) => c.folder), [clients]);
+  const toCheck = useMemo(() => clients.filter((c) => c.importNote).length, [clients]);
+  const answerRelation: AnswerRelation = (s, answer) => {
+    setData((prev) => ({ ...prev, relations: [...prev.relations, { a: s.a.id, b: s.b.id, kind: s.kind, answer }] }));
+    showToast(answer === "no" ? "החיבור בוטל" : s.kind === "family" ? "הקשר נשמר אצל שני הלקוחות" : "אוחדו ללקוח אחד");
+  };
+  const customerNames = useMemo(
+    () => (data.unknownFiles.length > 0 ? customerMap.groups.map((g) => g[0].name).sort(hebrewOrder.compare) : []),
+    [customerMap, data.unknownFiles.length],
+  );
+  const removeUnknown = (files: UnknownFile[]) => {
+    files.forEach((f) => deleteFile(f.fileId));
+    setData((prev) => ({ ...prev, unknownFiles: prev.unknownFiles.filter((f) => !files.includes(f)) }));
+  };
+  const assignUnknown = (f: UnknownFile, answer: UnknownAnswer) => {
+    const name = answer.name.trim();
+    const contact = answer.contact.trim();
+    const known = clients.find((c) => nameKey(c.name) === nameKey(name));
+    const clientType = known?.clientType ?? "פרטי";
+    const record: ClientRecord = {
+      ...emptyClient(),
+      stillPhotographers: 0,
+      name,
+      clientType,
+      phone: contact && !contact.includes("@") ? normalizePhone(contact) : contact ? "" : (known?.phone ?? ""),
+      email: contact.includes("@") ? contact : contact ? "" : (known?.email ?? ""),
+      offerDate: "",
+      eventDate: answer.eventDate,
+      location: answer.location.trim(),
+      fixedTotal: answer.price,
+      eventName: answer.about.trim(),
+      sourceFile: f.name,
+      fileSize: f.size,
+      fileId: f.fileId,
+      folder: f.folder,
+    };
+    setData((prev) => ({
+      ...prev,
+      clients: [record, ...prev.clients],
+      unknownFiles: prev.unknownFiles.filter((x) => x.id !== f.id),
+      // השם נבחר ביד, ולכן זה אותו לקוח גם אם הטלפון שונה
+      relations: known ? [...prev.relations, { a: known.id, b: record.id, kind: "same", answer: "yes" }] : prev.relations,
+    }));
+    showToast(known ? `נשמר אצל ${known.name}` : `נפתח לקוח: ${name}`);
+  };
+  const removeRelation = (relation: Relation) =>
+    setData((prev) => ({ ...prev, relations: prev.relations.filter((r) => r !== relation) }));
 
   const report = useMemo(() => {
     const inYear = (year: string) => yearFilter === "הכל" || year === yearFilter;
@@ -4758,7 +6053,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   }, [clients, expenses, yearFilter, showReport]);
 
   const pendingExpenses = expenses.filter((x) => !x.sentToPaperless && x.fileId);
-  const filterKey = [searchQuery, stageFilter, typeFilter, yearFilter].join("|");
+  const filterKey = [searchQuery, stageFilter, typeFilter, yearFilter, listMode, sort.by, sort.oldFirst].join("|");
 
   const yearSelect = (
     <select value={yearFilter} onChange={(e) => setYearFilter(e.target.value)} aria-label="סינון לפי שנה" className={fieldClass}>
@@ -4791,6 +6086,15 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         className="min-h-screen bg-[#F3F0F8] text-[#22103F] text-base"
         style={{ fontFamily: "Heebo, Assistant, 'Segoe UI', Arial, sans-serif", colorScheme: "light" }}
       >
+        {existing && (
+          <ExistingClientSheet
+            onFiles={(files) => {
+              setExisting(false);
+              void readOldQuotes(files);
+            }}
+            onClose={() => setExisting(false)}
+          />
+        )}
         {help && <HelpSheet topic={help} onTopic={setHelp} onClose={() => setHelp(null)} />}
         {toastMessage && (
           <div
@@ -4860,9 +6164,18 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         {openedClient ? (
           <ClientScreen
             key={openedClient.id}
-            history={clients
-              .filter((x) => x.id === openedClient.id || isSameCustomer(x, openedClient))
-              .sort((a, b) => (dealDate(a) < dealDate(b) ? 1 : -1))}
+            history={[...(customerMap.groups[customerMap.groupOf.get(openedClient.id) ?? -1] ?? [openedClient])].sort((a, b) =>
+              dealDate(a) < dealDate(b) ? 1 : -1,
+            )}
+            relations={
+              <RelationsBox
+                client={openedClient}
+                map={customerMap}
+                onAnswer={answerRelation}
+                onRemove={removeRelation}
+                onOpen={setOpenId}
+              />
+            }
             onOpen={setOpenId}
             onNewQuote={() => newQuoteFor(openedClient)}
             client={openedClient}
@@ -4878,18 +6191,19 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
             onEdit={() => editClient(openedClient)}
             onBack={() => setOpenId(null)}
             onDelete={() => {
-              deleteFile(openedClient.fileId);
+              deleteQuoteFiles(openedClient);
               setOpenId(null);
               setData((prev) => ({ ...prev, clients: prev.clients.filter((x) => x.id !== openedClient.id) }));
               showToast("ההצעה נמחקה");
             }}
             onOpenFile={() => openStoredFile(openedClient.fileId, openedClient.sourceFile)}
+            onShareFile={() => shareOriginal(openedClient)}
             showToast={showToast}
           />
         ) : (
           <div className={lead ? "pb-48" : "pb-28"}>
             <header className="bg-[#2A1052] text-white">
-              <div className="max-w-5xl mx-auto px-4 pt-5 pb-5 flex items-center justify-between gap-3">
+              <div className="max-w-5xl mx-auto px-4 pt-5 pb-5 flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <p className="text-sm text-[#DCD2EE]">
                     BizManage • גרסה {APP_VERSION}
@@ -4897,14 +6211,23 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                   </p>
                   <h1 className="text-2xl sm:text-3xl font-bold leading-tight">{titles[activeTab]}</h1>
                 </div>
-                <div className="flex items-center gap-1 shrink-0">
+                <div className="sm:order-last">
                   <HelpButton topic="all" light />
+                </div>
+                <div className="grid grid-cols-2 gap-2 w-full sm:w-auto sm:ms-auto">
                   <button
                     type="button"
                     onClick={() => setForm({ client: newQuote(), isNew: true })}
-                    className={`${button} bg-white text-[#2A1052] shrink-0`}
+                    className={`${button} bg-white text-[#2A1052]`}
                   >
                     + לקוח חדש
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExisting(true)}
+                    className={`${button} bg-[#43208A] text-white border border-[#8E75C4]`}
+                  >
+                    לקוח קיים
                   </button>
                 </div>
               </div>
@@ -4960,6 +6283,21 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                   />
                 </div>
               )}
+              {bulk.bulk && (
+                <BulkCard
+                  bulk={bulk.bulk}
+                  links={customerMap.suggestions.length}
+                  onPause={bulk.pause}
+                  onResume={() => void bulk.resume()}
+                  onCancel={() => void bulk.cancel()}
+                  onClose={bulk.close}
+                  onShowChecks={() => {
+                    setStageFilter("check");
+                    goToTab("clients");
+                    bulk.close();
+                  }}
+                />
+              )}
               {activeTab === "today" && (
                 <TodayScreen
                   clients={clients}
@@ -4976,22 +6314,21 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="שם, טלפון, תאריך או סטטוס"
+                    placeholder="שם, טלפון, מקום או תאריך"
                     aria-label="חיפוש לקוח"
                     className={fieldClass}
                   />
                   <TypeTabs value={typeFilter} onChange={setTypeFilter} clients={bothTypes} />
                   <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1">
-                    {(
-                      [
-                        ["all", "כל המצבים"],
-                        ["late", "באיחור"],
-                        ["offer", "הצעות פתוחות"],
-                        ["active", "בעבודה"],
-                        ["done", "הושלמו"],
-                        ["lost", "לא נסגרו"],
-                      ] as const
-                    ).map(([key, label]) => (
+                    {[
+                      ["all", "כל המצבים"] as const,
+                      ...(toCheck > 0 || stageFilter === "check" ? [["check", `לבדוק (${toCheck})`] as const] : []),
+                      ["late", "באיחור"] as const,
+                      ["offer", "הצעות פתוחות"] as const,
+                      ["active", "בעבודה"] as const,
+                      ["done", "הושלמו"] as const,
+                      ["lost", "לא נסגרו"] as const,
+                    ].map(([key, label]) => (
                       <button
                         key={key}
                         type="button"
@@ -5022,11 +6359,52 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                       </button>
                     ))}
                   </div>
+                  {clients.length > 1 && (
+                    <section className="bg-white rounded-2xl p-3 empty:hidden">
+                      <div className="flex items-center justify-between">
+                        <h2 className="font-bold">סדר הרשימה</h2>
+                        <HelpButton topic="order" />
+                      </div>
+                      <Intro id="order" />
+                    </section>
+                  )}
+                  <div role="group" aria-label="סדר הרשימה" className="space-y-2">
+                    <div className="flex gap-2 overflow-x-auto -mx-4 px-4 pb-1">
+                      {SORTS.filter(([by]) => by !== "folder" || hasFolders).map(([by, label]) => (
+                        <button
+                          key={by}
+                          type="button"
+                          aria-pressed={sort.by === by}
+                          onClick={() => sortBy({ ...sort, by })}
+                          className={`${button} shrink-0 ${sort.by === by ? "bg-[#2A1052] text-white" : "bg-white text-[#2A1052]"}`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    {sort.by === "date" && (
+                      <button
+                        type="button"
+                        onClick={() => sortBy({ ...sort, oldFirst: !sort.oldFirst })}
+                        className={`${button} text-[#2A1052] underline underline-offset-4`}
+                      >
+                        {sort.oldFirst ? "מהישן לחדש. להפוך" : "מהחדש לישן. להפוך"}
+                      </button>
+                    )}
+                  </div>
+                  <UnknownCard
+                    files={data.unknownFiles}
+                    names={customerNames}
+                    onOpen={(f) => openStoredFile(f.fileId, f.name)}
+                    onAssign={assignUnknown}
+                    onRemove={removeUnknown}
+                  />
+                  <SuggestionsCard suggestions={customerMap.suggestions} onAnswer={answerRelation} onOpen={openClient} />
                   <NewThing tip="import" seen={tipsSeen} onSeen={markTip}>
                     <div className="flex items-center justify-between">
                       <p className="text-sm text-[#62557A]">
                         {listMode === "customers"
-                          ? `${customers.length} לקוחות, ${filteredClients.length} הצעות`
+                          ? `${listRows.length === 1 ? "לקוח אחד" : `${listRows.length} לקוחות`}, ${filteredClients.length === 1 ? "הצעה אחת" : `${filteredClients.length} הצעות`}`
                           : `${filteredClients.length} מתוך ${clients.length} הצעות`}
                       </p>
                       <div className="flex items-center">
@@ -5043,7 +6421,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                         ref={importRef}
                         type="file"
                         multiple
-                        accept=".pdf,.doc,.docx,image/*"
+                        accept=".pdf,.doc,.docx,.zip,image/*"
                         aria-label="ייבוא הצעות ישנות"
                         onChange={pickOldQuotes}
                         className="hidden"
@@ -5054,13 +6432,12 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                     <div className={`${cardClass} text-center text-[#62557A]`}>
                       {clients.length === 0 ? "אין עדיין לקוחות. מתחילים בכפתור ״+ לקוח חדש״." : "אין לקוחות שמתאימים לסינון."}
                     </div>
-                  ) : listMode === "customers" ? (
-                    <CustomerList customers={customers} onOpen={openClient} />
                   ) : (
-                    <ClientList
+                    <SortedList
+                      rows={listRows}
+                      timeline={sort.by === "date"}
                       filterKey={filterKey}
                       pageMemory={listPage}
-                      clients={filteredClients}
                       today={today}
                       onOpen={openClient}
                     />
