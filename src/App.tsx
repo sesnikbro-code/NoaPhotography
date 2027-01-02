@@ -1,5 +1,6 @@
 import React, { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { closeReaders, readImages } from "./ocr";
+import { AGENCY, drawQuote, type QuoteDesign } from "./quoteDesign";
 import { APP_VERSION, CHANGELOG, TIPS, type TipKey } from "./news";
 import { HELP, type HelpTopic } from "./help";
 
@@ -20,6 +21,8 @@ interface Payment {
   amount: number;
 }
 
+type ServiceKey = "stills" | "video" | "live" | "editing" | "event";
+
 interface ClientRecord {
   id: string;
   name: string;
@@ -31,10 +34,16 @@ interface ClientRecord {
   stillPrice: number; // מחיר לצלם אחד
   videoPhotographers: number;
   videoPrice: number; // מחיר לצלם אחד
+  livePrice: number;
+  eventPrice: number; // מחיר לשעות האירוע, כשהן סעיף בפני עצמו
   editingPrice: number;
+  chosenServices: ServiceKey[]; // נבחרו בטופס, ולכן מופיעים בהצעה גם בלי מחיר משלהם
+  quantities: Partial<Record<ServiceKey, string>>; // כמות שונה משעות האירוע
+  serviceNotes: Partial<Record<ServiceKey, string>>; // פירוט חופשי מתחת לשירות
   extrasNote: string;
   extrasPrice: number;
   discountPercent: number;
+  discountAmount: number; // הנחה בשקלים. כשהיא מלאה היא קובעת, והאחוז מחושב ממנה
   contractSigned: boolean;
   poNumber: string;
   creditTerms: string; // "שוטף +30" וכדומה. ריק = לא נבחר
@@ -43,6 +52,12 @@ interface ClientRecord {
   eventName: string;
   services: string; // מה כלול, מתוך הצעה ישנה
   hours: string;
+  location: string;
+  quoteNotes: string; // הערות רק להצעה הזאת
+  hiddenNotes: string[]; // הערות קבועות שכובו בהצעה הזאת
+  quoteVat: "" | "with" | "without"; // איך המחיר מוצג בהצעה. ריק = לפי סוג הלקוח
+  pickup: boolean;
+  pickupPrice: number;
   depositAmount: number;
   payments: Payment[];
   invoiceDate: string;
@@ -95,6 +110,7 @@ interface AppData {
   expenses: ExpenseItem[];
   packages: PackageScript[];
   quoteTemplate: string;
+  quoteNotes: string; // הערות קבועות בדף של הצעת המחיר, שורה לכל הערה
   contractTemplate: string;
   paperlessUrl: string;
   paperlessEmail: string;
@@ -134,6 +150,12 @@ const DEFAULT_DATA: AppData = {
   expenses: [],
   packages: DEFAULT_PACKAGES,
   quoteTemplate: "תנאי תשלום: {תנאי תשלום}\nתוקף ההצעה: 14 יום.",
+  quoteNotes: [
+    "במידה וידרש יום צילום נוסף/השלמות עקב אי הגעה השירות יתומחר בעלות יום צילום נוסף.",
+    "כל שעה נוספת או חלק ממנה בעלות של ₪500 לאיש צוות.",
+    "במידה ויהיו שינויים או בקשות נוספות המחיר עלול להשתנות.",
+    "במידה ויעשה ביטול מצד המזמין לאחר אישור והזמנת העבודה, יחויב המזמין ב 50% מסך העסקה.",
+  ].join("\n"),
   contractTemplate:
     "חוזה עבודה – {לקוח}\nתאריך האירוע: {תאריך אירוע}\nמחיר סופי: {מחיר} כולל מע״מ\nתנאי תשלום: {תנאי תשלום}\nלאישור החוזה יש להשיב להודעה זו.",
   paperlessUrl: "https://app.paperless.co.il",
@@ -181,9 +203,26 @@ const newId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toStr
 /* ---------- חישובים לפי לקוח ---------- */
 
 const getSubtotal = (c: ClientRecord) =>
-  c.stillPhotographers * c.stillPrice + c.videoPhotographers * c.videoPrice + c.editingPrice + c.extrasPrice;
+  c.stillPhotographers * c.stillPrice +
+  c.videoPhotographers * c.videoPrice +
+  c.livePrice +
+  c.eventPrice +
+  c.editingPrice +
+  c.extrasPrice +
+  (c.pickup ? c.pickupPrice : 0);
 
-const getAfterDiscount = (c: ClientRecord) => Math.round(getSubtotal(c) * (1 - c.discountPercent / 100));
+const getAfterDiscount = (c: ClientRecord) =>
+  c.discountAmount > 0
+    ? Math.max(0, Math.round(getSubtotal(c) - c.discountAmount))
+    : Math.round(getSubtotal(c) * (1 - c.discountPercent / 100));
+
+// האחוז שהלקוח רואה. הנחה שהוזנה בשקלים מתורגמת לאחוז, עד ספרה אחת אחרי הנקודה
+const getDiscountPercent = (c: ClientRecord) => {
+  if (!c.discountAmount) return c.discountPercent;
+  const subtotal = getSubtotal(c);
+  if (!subtotal) return 0;
+  return Math.max(0.1, Math.round(Math.min(1, c.discountAmount / subtotal) * 1000) / 10);
+};
 
 // כונן שנקנה מהסוכנות מצטרף לחשבון רק אחרי שהלקוח אישר
 const getDiskCharge = (c: ClientRecord) => (c.hdSource === "נקנה מהסוכנות" && c.hdApprovedByClient ? c.hdAgencyPrice : 0);
@@ -266,10 +305,16 @@ const emptyClient = (): ClientRecord => ({
   stillPrice: 0,
   videoPhotographers: 0,
   videoPrice: 0,
+  livePrice: 0,
+  eventPrice: 0,
   editingPrice: 0,
+  chosenServices: [],
+  quantities: {},
+  serviceNotes: {},
   extrasNote: "",
   extrasPrice: 0,
   discountPercent: 0,
+  discountAmount: 0,
   contractSigned: false,
   poNumber: "",
   creditTerms: "",
@@ -278,6 +323,12 @@ const emptyClient = (): ClientRecord => ({
   eventName: "",
   services: "",
   hours: "",
+  location: "",
+  quoteNotes: "",
+  hiddenNotes: [],
+  quoteVat: "",
+  pickup: false,
+  pickupPrice: 0,
   depositAmount: 0,
   payments: [],
   invoiceDate: "",
@@ -462,7 +513,7 @@ const loadData = (fallback: AppData = DEFAULT_DATA): AppData => {
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? normalizeData(JSON.parse(raw)) : fallback;
+    return normalizeData(raw ? JSON.parse(raw) : fallback);
   } catch {
     // נתונים פגומים נשמרים בצד ולא נדרסים
     try {
@@ -526,6 +577,39 @@ const quotedLabel = (c: ClientRecord) => (c.clientType === "עסקי" ? "לפנ�
 const fromQuotedPrice = (c: ClientRecord, price: number) =>
   c.clientType === "עסקי" ? Math.round(price * (1 + vatRateOf(c))) : price;
 
+// בהצעה עצמה אפשר לבחור אם להציג את המחיר עם או בלי מע״מ. מה שהלקוח משלם לא משתנה
+const showsVat = (c: ClientRecord) => (c.quoteVat ? c.quoteVat === "with" : c.clientType === "פרטי");
+const getShownPrice = (c: ClientRecord) => (showsVat(c) ? getTotal(c) : Math.round(getTotal(c) / (1 + vatRateOf(c))));
+
+const SERVICES: { key: ServiceKey; name: string; title: string }[] = [
+  { key: "stills", name: "צלם סטילס", title: "צילומי סטילס" },
+  { key: "video", name: "צלם וידאו", title: "צילום וידאו" },
+  { key: "live", name: "שידור לייב", title: "שידור לייב" },
+  { key: "editing", name: "עריכה", title: "עריכה" },
+  { key: "event", name: "שעות אירוע", title: "" },
+];
+const servicePrice = (c: ClientRecord, key: ServiceKey) =>
+  ({
+    stills: c.stillPhotographers * c.stillPrice,
+    video: c.videoPhotographers * c.videoPrice,
+    live: c.livePrice,
+    editing: c.editingPrice,
+    event: c.eventPrice,
+  })[key];
+const quotedServices = (c: ClientRecord) =>
+  SERVICES.filter(({ key }) => c.chosenServices.includes(key) || servicePrice(c, key) > 0);
+// עריכה לא נמדדת בשעות האירוע, ולכן היא ריקה עד שבוחרים לה כמות
+const getQuantity = (c: ClientRecord, key: ServiceKey) => c.quantities[key] ?? (key === "editing" ? "" : c.hours);
+
+const PICKUP_NOTE = "ההצעה כוללת איסוף להר חוצבים.";
+const noteLines = (text: string) =>
+  text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+const newQuote = (): ClientRecord => ({ ...emptyClient(), chosenServices: ["stills"], hours: "עד שעה" });
+
 const crewText = (c: ClientRecord) =>
   [
     c.stillPhotographers > 0 && (c.sourceFile || c.stillPrice > 0) && `${c.stillPhotographers} סטילס`,
@@ -535,15 +619,7 @@ const crewText = (c: ClientRecord) =>
     .join(", ");
 
 const servicesText = (c: ClientRecord) =>
-  c.services ||
-  [
-    c.stillPhotographers * c.stillPrice > 0 && "צילום סטילס",
-    c.videoPhotographers * c.videoPrice > 0 && "צילום וידאו",
-    c.editingPrice > 0 && "עריכה",
-    c.extrasNote,
-  ]
-    .filter(Boolean)
-    .join(", ");
+  c.services || [...quotedServices(c).map(({ title }) => title), c.extrasNote].filter(Boolean).join(", ");
 
 const contactText = (c: ClientRecord) => [c.contactName, c.phone && showPhone(c.phone), c.email].filter(Boolean).join(" • ");
 
@@ -651,6 +727,7 @@ interface PdfContent {
   lines: PdfLine[];
   body: string;
   signature: boolean;
+  design?: QuoteDesign; // הדף המעוצב של הצעת המחיר. בלעדיו: מסמך פשוט
 }
 
 interface PdfFile {
@@ -779,9 +856,24 @@ const buildPdf = (title: string, pages: { jpeg: Uint8Array; width: number; heigh
   return new Blob(parts as BlobPart[], { type: "application/pdf" });
 };
 
+const packPdf = async (title: string, canvases: HTMLCanvasElement[]): Promise<PdfFile> => {
+  const pages = [];
+  for (const canvas of canvases) {
+    const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
+    if (!jpeg) throw new Error("jpeg");
+    pages.push({ jpeg: new Uint8Array(await jpeg.arrayBuffer()), width: canvas.width, height: canvas.height });
+  }
+  return { blob: buildPdf(title, pages), preview: canvases[0].toDataURL("image/jpeg", 0.8), pageCount: canvases.length };
+};
+
 const createPdf = async (content: PdfContent, business: Business): Promise<PdfFile> => {
-  await Promise.all([400, 700].map((weight) => document.fonts?.load(`${weight} 20px Heebo`, "אב1").catch(() => undefined)));
+  await Promise.all([400, 500, 700].map((weight) => document.fonts?.load(`${weight} 20px Heebo`, "אב1").catch(() => undefined)));
   const logo = business.logo ? await loadImage(business.logo).catch(() => null) : null;
+  if (content.design)
+    return packPdf(
+      content.title,
+      drawQuote(content.design, logo ?? (await loadImage(AGENCY.logo).catch(() => null)), PAGE.scale),
+    );
 
   const { width, height, margin, scale } = PAGE;
   const rightEdge = width - margin;
@@ -967,55 +1059,91 @@ const createPdf = async (content: PdfContent, business: Business): Promise<PdfFi
     }
   });
 
-  const pages = [];
-  for (const canvas of canvases) {
-    const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
-    if (!jpeg) throw new Error("jpeg");
-    pages.push({ jpeg: new Uint8Array(await jpeg.arrayBuffer()), width: canvas.width, height: canvas.height });
-  }
-  return { blob: buildPdf(content.title, pages), preview: canvases[0].toDataURL("image/jpeg", 0.8), pageCount: canvases.length };
+  return packPdf(content.title, canvases);
 };
 
 const pdfFileName = (kind: string, c: ClientRecord) => `${kind} - ${c.name.replace(/[\\/:*?"<>|\s]+/g, " ").trim()}.pdf`;
 
-const quotePdf = (c: ClientRecord, ending: string): PdfContent => {
-  const photographers = (kind: string, count: number) =>
-    count === 1 ? `צילום ${kind}, צלם אחד` : `צילום ${kind}, ${count} צלמים`;
-  const stills = c.stillPhotographers * c.stillPrice;
-  const video = c.videoPhotographers * c.videoPrice;
-  const base = c.fixedTotal > 0 ? Math.round(c.fixedTotal / (1 + vatRateOf(c))) : getAfterDiscount(c) + getDiskCharge(c);
-  const lines: PdfLine[] = [];
-  if (stills > 0) lines.push({ label: photographers("סטילס", c.stillPhotographers), value: money(stills) });
-  if (video > 0) lines.push({ label: photographers("וידאו", c.videoPhotographers), value: money(video) });
-  if (c.editingPrice > 0) lines.push({ label: "עריכה", value: money(c.editingPrice) });
-  if (c.extrasNote || c.extrasPrice > 0)
-    lines.push({ label: c.extrasNote || "תוספות", value: c.extrasPrice > 0 ? money(c.extrasPrice) : "כלול" });
-  if (c.discountPercent > 0)
-    lines.push({ label: `הנחה של ${c.discountPercent}%`, value: ltr(`-${money(getSubtotal(c) - getAfterDiscount(c))}`) });
-  if (getDiskCharge(c) > 0) lines.push({ label: "כונן קשיח", value: money(getDiskCharge(c)) });
-  if (c.clientType === "עסקי") {
-    lines.push({ label: "סכום לפני מע״מ", value: money(base) });
-    lines.push({ label: `מע״מ ${Math.round(vatRateOf(c) * 100)}%`, value: money(getTotal(c) - base) });
-  }
-  lines.push({ label: "סה״כ לתשלום, כולל מע״מ", value: money(getTotal(c)), strong: true });
+const HEBREW_DATE = new Intl.DateTimeFormat("he-IL", { day: "numeric", month: "long", year: "numeric" });
+const shortDate = (iso: string) => showDate(iso).replace(/\.20(\d\d)$/, ".$1");
+const longDate = (iso: string) => {
+  const [y, m, d] = iso.split("-").map(Number);
+  return HEBREW_DATE.format(new Date(y, m - 1, d));
+};
+
+const quotePdf = (c: ClientRecord, notes: string): PdfContent => {
+  const crew = (kind: string, count: number) => (count === 1 ? `צלם ${kind}` : `${count} צלמי ${kind}`);
+  const quoted = quotedServices(c);
+  const has = (key: ServiceKey) => quoted.some((service) => service.key === key);
+  const names: Partial<Record<ServiceKey, string>> = {
+    stills: crew("סטילס", Math.max(1, c.stillPhotographers)),
+    video: crew("וידאו", Math.max(1, c.videoPhotographers)),
+  };
+  const rows: QuoteDesign["rows"] = quoted.map(({ key, name }) => ({
+    service: names[key] ?? name,
+    amount: getQuantity(c, key),
+    detail: c.serviceNotes[key]?.trim(),
+  }));
+  if (c.extrasNote || c.extrasPrice > 0) rows.push({ service: c.extrasNote || "תוספות", amount: "" });
+  if (getDiskCharge(c) > 0) rows.push({ service: "כונן קשיח", amount: "" });
+  if (rows.length === 0) for (const service of c.services.split(",")) rows.push({ service: service.trim(), amount: c.hours });
+
+  const services = [...quoted.map(({ title }) => title), c.extrasNote].filter(Boolean);
+  const discount = getDiscountPercent(c);
+  const vat = showsVat(c);
+  const info: [string, string][] = [
+    ["שירות", services.join(", ") || c.services],
+    ["אירוע", c.eventName],
+    ["תאריך", c.eventDate && shortDate(c.eventDate)],
+    ["שעות", c.hours],
+    ["מיקום", c.location],
+    ["טלפון איש קשר", [c.contactName, c.phone && ltr(showPhone(c.phone)), c.email && ltr(c.email)].filter(Boolean).join(" ")],
+  ];
+  const fixedNotes = noteLines(notes)
+    .filter((note) => !c.hiddenNotes.includes(note))
+    .map((note) => fillTemplate(note, c));
+  const delivery = ["צילום לפי בקשת הלקוח,", "לינק להורדת התמונות באיכות מלאה."];
+  const details: QuoteDesign["details"] = [];
+  if (has("stills"))
+    details.push({
+      label: "צילום סטילס",
+      lines: [`${Math.max(1, c.stillPhotographers)} ${crew("סטילס", c.stillPhotographers).replace(/^\d+ /, "")}`, ...delivery],
+    });
+  if (has("video"))
+    details.push({
+      label: "צילום וידאו",
+      lines: [
+        `${Math.max(1, c.videoPhotographers)} ${crew("וידאו", c.videoPhotographers).replace(/^\d+ /, "")}`,
+        ...(has("stills") ? ["לינק להורדת הסרטון באיכות מלאה."] : ["צילום לפי בקשת הלקוח,", "לינק להורדת הסרטון באיכות מלאה."]),
+      ],
+    });
   return {
-    title: "הצעת מחיר",
+    title: AGENCY.title,
     fileName: pdfFileName("הצעת מחיר", c),
-    info: [
-      `לכבוד: ${c.name}`,
-      ...(c.contactName ? [`לידי: ${c.contactName}`] : []),
-      `תאריך ההצעה: ${showDate(c.offerDate)}`,
-      ...(c.eventName ? [`אירוע: ${c.eventName}`] : []),
-      ...(c.eventDate ? [`תאריך האירוע: ${showDate(c.eventDate)}`] : []),
-      ...(c.hours ? [`שעות: ${c.hours}`] : []),
-    ],
-    lines,
-    body: fillTemplate(ending, c),
+    info: [],
+    lines: [],
+    body: "",
     signature: false,
+    design: {
+      date: c.offerDate ? longDate(c.offerDate) : "",
+      customer: c.name,
+      info: info.filter(([, value]) => value),
+      priceTitle: discount > 0 ? `מחיר אחרי ${discount}% הנחה` : "מחיר",
+      rows,
+      totalLabel: vat ? 'סכום כולל מע"מ' : 'סכום ללא מע"מ',
+      total: getShownPrice(c).toLocaleString("en-US"),
+      notes: [
+        { text: vat ? 'המחיר כולל מע"מ.' : 'המחיר לא כולל מע"מ.' },
+        ...(c.pickup ? [{ text: PICKUP_NOTE }] : []),
+        ...noteLines(c.quoteNotes).map((text) => ({ text })),
+        ...fixedNotes.map((text) => ({ text })),
+        { text: `תנאי תשלום : ${getPaymentTerms(c)}.`, strong: true },
+      ],
+      details,
+    },
   };
 };
 
-// השורה הראשונה בתבנית החוזה היא הכותרת של המסמך
 const contractPdf = (c: ClientRecord, template: string): PdfContent => {
   const [title, ...rest] = fillTemplate(template, c).trim().split("\n");
   return {
@@ -1254,8 +1382,13 @@ const findDates = (line: string) => {
       found.push(`${year}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`);
   };
   for (const m of line.matchAll(/(?<!\d)(\d{1,2})\s?[./-]\s?(\d{1,2})\s?[./-]\s?(\d{4}|\d{2})(?!\d)/g)) add(+m[1], +m[2], +m[3]);
-  for (const m of line.matchAll(new RegExp(`(?<!\\d)(\\d{1,2})\\s+[בל]?(${HEBREW_MONTHS.join("|")})\\s+(\\d{4})`, "g")))
-    add(+m[1], HEBREW_MONTHS.indexOf(m[2]) + 1, +m[3]);
+  // בקריאה מתמונה נכנס לפעמים לכלוך לפני השנה, או אות אחת שגויה בשם החודש
+  for (const m of line.matchAll(/(?<!\d)(\d{1,2})\s+([א-ת]{3,8})(?:\s+[^\sא-ת]{1,2}(?=\s))?\s+(\d{4})(?!\d)/g)) {
+    const near = (month: string, word: string) =>
+      month === word ||
+      (month.length > 4 && month.length === word.length && Array.from(month).filter((ch, i) => ch !== word[i]).length === 1);
+    add(+m[1], HEBREW_MONTHS.findIndex((month) => near(month, m[2]) || near(month, m[2].replace(/^[בל]/, ""))) + 1, +m[3]);
+  }
   return found;
 };
 
@@ -1319,8 +1452,9 @@ const findHours = (lines: string[]) => {
   const label = useful.map((l) => l.match(/(?:^|\s)ה?שעות\s*:\s*(.+)/)?.[1]).find(Boolean);
   const daily = useful.some((l) => /\s{2,}יומי/.test(l)) ? "יומי" : "";
   const amount = most ? `${most[1] ? "עד " : ""}${most[2]} שעות` : daily;
+  const same = (text: string) => text.replace(/[\s.]+/g, "");
   const time = range ? `${range[1]}–${range[2]}` : (label ?? "").replace(/[\s.]+$/, "").slice(0, 30);
-  return [amount, time].filter(Boolean).join(", ");
+  return (same(amount) === same(time) ? [amount] : [amount, time]).filter(Boolean).join(", ");
 };
 
 const findTerms = (lines: string[]) => {
@@ -1360,7 +1494,7 @@ const findContact = (lines: string[], ownPhones: Set<string>, customer: string) 
   }
   // "לידי" נספר רק בראש המסמך. בהמשך הוא חלק מהנוסח הקבוע
   const label = /(?:איש|אשת) ה?קשר\s*[:–-]|(?:^|,\s*|\s{2,})לידי(?=[\s:])/;
-  const line = lines.slice(0, 16).find((l) => label.test(l)) ?? "";
+  const line = lines.slice(0, 16).find((l) => label.test(l)) ?? lines.slice(16, 28).find((l) => /איש ה?קשר\s*:/.test(l)) ?? "";
   const named = clean(
     line
       .slice(line.match(label)?.index)
@@ -1385,7 +1519,7 @@ const findEventName = (lines: string[]) => {
       .split(/\s{2,}/)[0]
       .replace(/[\s.:,–-]+$/, "")
       .trim();
-    if (name.length > 1) return name.slice(0, 60);
+    if (name.length > 1 && !/^צילומ?י?ם?$/.test(name)) return name.slice(0, 60);
   }
   return "";
 };
@@ -1431,7 +1565,10 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>, ownE
   const dated = lines.flatMap((l, i) => {
     const dates = findDates(l);
     if (dates.length === 0) return [];
-    const words = l.replace(new RegExp(HEBREW_MONTHS.join("|"), "g"), "");
+    const words = l
+      .replace(new RegExp(HEBREW_MONTHS.join("|"), "g"), "")
+      .replace(/(\d{1,2}\s+)[א-ת]{3,8}(?=[^א-ת]{1,8}\d{4})/, "$1")
+      .replace(/(^|\s)וו(?=\s|$)/g, " "); // לכלוך שנכנס בקריאה מתמונה
     const bare = !/[א-ת]{2}/.test(words) && !/[א-ת]{3}[^.]*:\s*$/.test(lines[i - 1] ?? "");
     // התווית יכולה להיות בשורה עצמה או לבד בשורה שמעליה
     const context = /[א-ת]{3}/.test(l) ? l : `${lines[i - 1] ?? ""} ${l}`;
@@ -1536,6 +1673,10 @@ const parseQuote = (text: string, fileName: string, ownPhones: Set<string>, ownE
     eventName: findEventName(lines),
     services,
     hours: findHours(lines),
+    location: (lines.map((l) => l.match(/(?:^|\s)(?:מיקום|מקום ה?אירוע)\s*:\s*(.+)/)?.[1]).find(Boolean) ?? "")
+      .split(/\s{2,}/)[0]
+      .replace(/[\s.]+$/, "")
+      .slice(0, 60),
     creditTerms: findTerms(lines),
     stillPhotographers: crew("סטיל"),
     videoPhotographers: crew("ויד"),
@@ -2447,6 +2588,7 @@ function BusinessSettings({
 
 function ClientForm(props: {
   initial: ClientRecord;
+  notes: string;
   isNew: boolean;
   onSave: (c: ClientRecord) => void;
   onCancel: () => void;
@@ -2522,24 +2664,16 @@ function ClientForm(props: {
             />
           </Field>
           <DetailFields client={draft} onChange={set} />
-          <NumberField
-            label="מספר צלמי סטילס"
-            value={draft.stillPhotographers}
-            onChange={(n) => set({ stillPhotographers: n })}
-          />
-          <NumberField label="מחיר לצלם סטילס אחד (₪)" value={draft.stillPrice} onChange={(n) => set({ stillPrice: n })} />
-          <NumberField
-            label="מספר צלמי וידאו"
-            value={draft.videoPhotographers}
-            onChange={(n) => set({ videoPhotographers: n })}
-          />
-          <NumberField label="מחיר לצלם וידאו אחד (₪)" value={draft.videoPrice} onChange={(n) => set({ videoPrice: n })} />
-          <NumberField label="עריכה (₪)" value={draft.editingPrice} onChange={(n) => set({ editingPrice: n })} />
-          <NumberField label="הנחה (%)" value={draft.discountPercent} max={100} onChange={(n) => set({ discountPercent: n })} />
+          <div className="col-span-2">
+            <ServicesPicker client={draft} onChange={set} />
+          </div>
           <Field label="תיאור תוספות">
             <input value={draft.extrasNote} onChange={(e) => set({ extrasNote: e.target.value })} className={fieldClass} />
           </Field>
           <NumberField label="מחיר תוספות (₪)" value={draft.extrasPrice} onChange={(n) => set({ extrasPrice: n })} />
+          <div className="col-span-2">
+            <DiscountFields client={draft} onChange={set} />
+          </div>
           {draft.clientType === "עסקי" && (
             <div className="col-span-2">
               <TermsPicker value={draft.creditTerms} onChange={(creditTerms) => set({ creditTerms })} />
@@ -2548,9 +2682,19 @@ function ClientForm(props: {
           {draft.clientType === "פרטי" && (
             <NumberField label="מקדמה שסוכמה (₪)" value={draft.depositAmount} onChange={(n) => set({ depositAmount: n })} />
           )}
+          <div className="col-span-2">
+            <NotesPicker client={draft} notes={props.notes} onChange={set} />
+          </div>
         </div>
         <div className="sticky bottom-0 bg-white pt-3 pb-1 border-t border-[#E3DEEC] space-y-3">
-          <Row strong label="סה״כ כולל מע״מ" value={money(getTotal(draft))} />
+          <div>
+            <Row
+              strong
+              label={`בהצעה, ${showsVat(draft) ? "כולל מע״מ" : "ללא מע״מ"}${getDiscountPercent(draft) > 0 ? `, אחרי ${getDiscountPercent(draft)}% הנחה` : ""}`}
+              value={money(getShownPrice(draft))}
+            />
+            {!showsVat(draft) && <Row label="סה״כ כולל מע״מ" value={money(getTotal(draft))} />}
+          </div>
           <div className="flex gap-2">
             <button type="submit" className={`${darkBtn} flex-1`}>
               שמור
@@ -2807,8 +2951,276 @@ function ProgressSteps({ client: c, summary: s }: { client: ClientRecord; summar
 }
 
 // הפרטים שמזהים אירוע. אותם שדות בייבוא ובעריכה
+const hoursText = (n: number) => (n === 1 ? "עד שעה" : `עד ${n} שעות`);
+const hoursOf = (text: string) => {
+  if (/^(עד )?שעה( אחת)?$/.test(text.trim())) return 1;
+  return Number(text.match(/^(?:עד\s*)?(\d{1,2}(?:\.\d)?)\s*(?:שעות)?$/)?.[1] ?? 0);
+};
+
+// כמות בשעות, לא פחות משעה. אפשר גם לכתוב בחופשי, למשל "יום צילום"
+function QuantityField({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  const hours = hoursOf(value);
+  return (
+    <div className="flex items-end gap-2">
+      <button
+        type="button"
+        aria-label={`${label}: שעה פחות`}
+        disabled={hours <= 1}
+        onClick={() => onChange(hoursText(Math.max(1, Math.ceil(hours) - 1)))}
+        className={`${softBtn} text-xl`}
+      >
+        −
+      </button>
+      <div className="flex-1 min-w-0">
+        <Field label={label}>
+          <input
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            onBlur={() => /^[\d.\s]+$/.test(value) && onChange(hoursText(Math.max(1, hours)))}
+            placeholder="מינימום שעה"
+            className={`${fieldClass} text-center`}
+          />
+        </Field>
+      </div>
+      <button
+        type="button"
+        aria-label={`${label}: שעה נוספת`}
+        onClick={() => onChange(hoursText(Math.floor(hours) + 1))}
+        className={`${softBtn} text-xl`}
+      >
+        +
+      </button>
+    </div>
+  );
+}
+
+function SwitchRow({ label, on, onChange }: { label: string; on: boolean; onChange: (on: boolean) => void }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={on}
+      onClick={() => onChange(!on)}
+      className="w-full min-h-[44px] flex items-center gap-3 py-2 text-right rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#5B2BB5]"
+    >
+      <span className={`w-11 h-6 shrink-0 rounded-full p-0.5 transition-colors ${on ? "bg-[#12925F]" : "bg-[#CFC6DF]"}`}>
+        <span className={`block w-5 h-5 rounded-full bg-white transition-transform ${on ? "-translate-x-5" : ""}`} />
+      </span>
+      <span className={`flex-1 min-w-0 text-[15px] leading-snug ${on ? "text-[#22103F]" : "text-[#62557A]"}`}>{label}</span>
+    </button>
+  );
+}
+
+// אילו שירותים בהצעה, כמה מכל אחד ובאיזה מחיר
+function ServicesPicker({ client: c, onChange }: { client: ClientRecord; onChange: (patch: Partial<ClientRecord>) => void }) {
+  const removed = useRef<Partial<ClientRecord>>({}); // מחיר של שירות שכובה בטעות חוזר כשמדליקים אותו שוב
+  const quoted = quotedServices(c).map(({ key }) => key);
+  const isOn = (key: ServiceKey) =>
+    quoted.includes(key) ||
+    (c.sourceFile !== "" && ((key === "stills" && c.stillPhotographers > 0) || (key === "video" && c.videoPhotographers > 0)));
+  const toggle = (key: ServiceKey) => {
+    const on = isOn(key);
+    const chosenServices = on ? c.chosenServices.filter((k) => k !== key) : [...c.chosenServices, key];
+    const fields = {
+      stills: { stillPhotographers: c.stillPhotographers, stillPrice: c.stillPrice },
+      video: { videoPhotographers: c.videoPhotographers, videoPrice: c.videoPrice },
+      live: { livePrice: c.livePrice },
+      editing: { editingPrice: c.editingPrice },
+      event: { eventPrice: c.eventPrice },
+    }[key];
+    if (on) {
+      Object.assign(removed.current, fields);
+      onChange({ chosenServices, ...Object.fromEntries(Object.keys(fields).map((name) => [name, 0])) });
+      return;
+    }
+    const back = Object.fromEntries(Object.keys(fields).map((name) => [name, removed.current[name as keyof ClientRecord] ?? 0]));
+    for (const name of ["stillPhotographers", "videoPhotographers"]) if (name in back) back[name] = Number(back[name]) || 1;
+    onChange({ chosenServices, ...back });
+  };
+  // שירות שעורכים נשאר פתוח גם ברגע שהשדה שלו ריק
+  const edit = (key: ServiceKey, patch: Partial<ClientRecord>) =>
+    onChange({ ...patch, chosenServices: [...c.chosenServices.filter((k) => k !== key), key] });
+  const quantity = (key: ServiceKey, name: string) => (
+    <div className="col-span-2">
+      <QuantityField
+        label={`כמות, ${name}`}
+        value={getQuantity(c, key)}
+        onChange={(value) => onChange({ quantities: { ...c.quantities, [key]: value } })}
+      />
+    </div>
+  );
+  return (
+    <div className="space-y-2.5">
+      <p className="font-bold text-lg text-[#22103F]">שירות</p>
+      <div role="group" aria-label="שירותים בהצעה" className="grid grid-cols-2 gap-2">
+        {SERVICES.map(({ key, name }) => (
+          <button
+            key={key}
+            type="button"
+            aria-pressed={isOn(key)}
+            onClick={() => toggle(key)}
+            className={`${choiceBtn(isOn(key))} ${key === "event" ? "col-span-2" : ""}`}
+          >
+            {isOn(key) ? `✓ ${name}` : name}
+          </button>
+        ))}
+      </div>
+      {SERVICES.filter(({ key }) => isOn(key)).map(({ key, name }) => (
+        <div key={key} role="group" aria-label={name} className="bg-[#F6F3FB] rounded-xl p-3 grid grid-cols-2 gap-2.5">
+          <p className="col-span-2 font-semibold text-[#22103F]">{name}</p>
+          {key === "stills" && (
+            <>
+              <NumberField
+                label="מספר צלמי סטילס"
+                value={c.stillPhotographers}
+                onChange={(n) => edit("stills", { stillPhotographers: n })}
+              />
+              <NumberField
+                label="מחיר לצלם סטילס אחד (₪)"
+                value={c.stillPrice}
+                onChange={(n) => edit("stills", { stillPrice: n })}
+              />
+            </>
+          )}
+          {key === "video" && (
+            <>
+              <NumberField
+                label="מספר צלמי וידאו"
+                value={c.videoPhotographers}
+                onChange={(n) => edit("video", { videoPhotographers: n })}
+              />
+              <NumberField
+                label="מחיר לצלם וידאו אחד (₪)"
+                value={c.videoPrice}
+                onChange={(n) => edit("video", { videoPrice: n })}
+              />
+            </>
+          )}
+          {key === "live" && (
+            <div className="col-span-2">
+              <NumberField label="מחיר לשידור לייב (₪)" value={c.livePrice} onChange={(n) => edit("live", { livePrice: n })} />
+            </div>
+          )}
+          {key === "editing" && (
+            <div className="col-span-2">
+              <NumberField
+                label="מחיר לעריכה (₪)"
+                value={c.editingPrice}
+                onChange={(n) => edit("editing", { editingPrice: n })}
+              />
+            </div>
+          )}
+          {key === "event" && (
+            <div className="col-span-2">
+              <NumberField
+                label="מחיר לשעות האירוע (₪). ריק = כלול במחיר"
+                value={c.eventPrice}
+                onChange={(n) => edit("event", { eventPrice: n })}
+              />
+            </div>
+          )}
+          {quantity(key, name)}
+          <div className="col-span-2 relative pt-2">
+            <span className="absolute top-[3px] right-6 w-3 h-3 rotate-45 bg-white border-t border-l border-[#CFC6DF]" />
+            <textarea
+              rows={2}
+              aria-label={`פירוט, ${name}`}
+              value={c.serviceNotes[key] ?? ""}
+              onChange={(e) => onChange({ serviceNotes: { ...c.serviceNotes, [key]: e.target.value } })}
+              placeholder={`פירוט חופשי, יופיע מתחת ל"${name}"`}
+              className="block w-full bg-white border border-[#CFC6DF] rounded-2xl px-4 py-2.5 text-base text-[#22103F] focus:outline-none focus:ring-2 focus:ring-[#5B2BB5]"
+            />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// ההנחה בשקלים נשארת אצל מי שכותב את ההצעה. הלקוח רואה רק אחוז
+function DiscountFields({ client: c, onChange }: { client: ClientRecord; onChange: (patch: Partial<ClientRecord>) => void }) {
+  const percent = getDiscountPercent(c);
+  return (
+    <div role="group" aria-label="הנחה" className="bg-[#FFF3C4] rounded-xl p-3 space-y-2.5">
+      <p className="font-semibold text-[#22103F]">הנחה, רק את רואה את הסכום</p>
+      <div className="grid grid-cols-2 gap-2.5">
+        <NumberField
+          label="סכום הנחה (₪)"
+          value={c.discountAmount || getSubtotal(c) - getAfterDiscount(c)}
+          onChange={(n) => onChange({ discountAmount: n, discountPercent: 0 })}
+        />
+        <NumberField
+          label="הנחה (%)"
+          value={percent}
+          max={100}
+          onChange={(n) => onChange({ discountPercent: n, discountAmount: 0 })}
+        />
+      </div>
+      <p className="text-sm text-[#4A3B63]">
+        {percent > 0 ? `בהצעה יהיה כתוב: מחיר אחרי ${percent}% הנחה` : "ממלאים אחד מהשניים, והשני מחושב לבד"}
+      </p>
+    </div>
+  );
+}
+
+// מה נכנס להערות של ההצעה
+function NotesPicker(props: { client: ClientRecord; notes: string; onChange: (patch: Partial<ClientRecord>) => void }) {
+  const { client: c, onChange } = props;
+  return (
+    <div role="group" aria-label="הערות בהצעה" className="space-y-2.5">
+      <p className="font-bold text-lg text-[#22103F]">הערות בהצעה</p>
+      <div role="group" aria-label="מע״מ בהצעה" className="grid grid-cols-2 gap-2">
+        {([false, true] as const).map((vat) => (
+          <button
+            key={String(vat)}
+            type="button"
+            aria-pressed={showsVat(c) === vat}
+            onClick={() => onChange({ quoteVat: vat ? "with" : "without" })}
+            className={`${choiceBtn(showsVat(c) === vat)} flex-col py-2`}
+          >
+            <span>{vat ? "כולל מע״מ" : "ללא מע״מ"}</span>
+            <span className="text-[13px] font-normal tabular-nums">
+              {money(getShownPrice({ ...c, quoteVat: vat ? "with" : "without" }))}
+            </span>
+          </button>
+        ))}
+      </div>
+      <div className="divide-y divide-[#E9E4F1]">
+        <div>
+          <SwitchRow label={PICKUP_NOTE} on={c.pickup} onChange={(pickup) => onChange({ pickup })} />
+          {c.pickup && (
+            <div className="pb-3">
+              <NumberField
+                label="תוספת מחיר לאיסוף (₪). ריק = כלול במחיר"
+                value={c.pickupPrice}
+                onChange={(n) => onChange({ pickupPrice: n })}
+              />
+            </div>
+          )}
+        </div>
+        {noteLines(props.notes).map((note) => (
+          <SwitchRow
+            key={note}
+            label={note}
+            on={!c.hiddenNotes.includes(note)}
+            onChange={(on) => onChange({ hiddenNotes: on ? c.hiddenNotes.filter((n) => n !== note) : [...c.hiddenNotes, note] })}
+          />
+        ))}
+      </div>
+      <Field label="הערה נוספת רק להצעה הזאת, שורה לכל הערה">
+        <textarea
+          rows={2}
+          value={c.quoteNotes}
+          onChange={(e) => onChange({ quoteNotes: e.target.value })}
+          className={`${fieldClass} py-2`}
+        />
+      </Field>
+    </div>
+  );
+}
+
 function DetailFields({ client: c, onChange }: { client: ClientRecord; onChange: (patch: Partial<ClientRecord>) => void }) {
-  const text = (key: "eventName" | "contactName" | "email" | "services" | "hours", label: string) => (
+  const text = (key: "eventName" | "contactName" | "email" | "services" | "location", label: string) => (
     <Field label={label}>
       <input
         value={c[key]}
@@ -2824,7 +3236,10 @@ function DetailFields({ client: c, onChange }: { client: ClientRecord; onChange:
       {c.sourceFile && <div className="col-span-2">{text("services", "שירותים")}</div>}
       {text("contactName", "איש קשר")}
       {text("email", "מייל")}
-      <div className="col-span-2">{text("hours", "כמות שעות")}</div>
+      <div className="col-span-2">
+        <QuantityField label="כמות שעות" value={c.hours} onChange={(hours) => onChange({ hours })} />
+      </div>
+      <div className="col-span-2">{text("location", "מיקום")}</div>
     </>
   );
 }
@@ -3528,19 +3943,21 @@ function HardDiskBox({ client: c, onUpdate, onSend }: { client: ClientRecord; on
 }
 
 const buildQuote = (c: ClientRecord, ending: string) => {
-  const stills = c.stillPhotographers * c.stillPrice;
-  const video = c.videoPhotographers * c.videoPrice;
   const lines = [`היי ${c.name}, להלן הצעת המחיר עבורכם:`];
   if (c.eventName) lines.push(`• אירוע: ${c.eventName}`);
   if (c.eventDate) lines.push(`• תאריך האירוע: ${showDate(c.eventDate)}`);
   if (c.hours) lines.push(`• שעות: ${c.hours}`);
-  if (stills > 0) lines.push(`• סטילס (צלמים: ${c.stillPhotographers}): ${money(stills)}`);
-  if (video > 0) lines.push(`• וידאו (צלמים: ${c.videoPhotographers}): ${money(video)}`);
-  if (c.editingPrice > 0) lines.push(`• עריכה: ${money(c.editingPrice)}`);
-  if (c.extrasPrice > 0) lines.push(`• ${c.extrasNote || "תוספות"}: ${money(c.extrasPrice)}`);
-  else if (c.extrasNote) lines.push(`• ${c.extrasNote}`);
-  if (c.discountPercent > 0) lines.push(`• הנחה של ${c.discountPercent}%: ${money(getSubtotal(c) - getAfterDiscount(c))}`);
-  if (getDiskCharge(c) > 0) lines.push(`• כונן קשיח: ${money(getDiskCharge(c))}`);
+  if (c.location) lines.push(`• מיקום: ${c.location}`);
+  // המחיר של כל שירות לא נשלח ללקוח, כמו בקובץ. רק המחיר הסופי
+  for (const { key, name, title } of quotedServices(c)) {
+    const count = key === "stills" ? c.stillPhotographers : key === "video" ? c.videoPhotographers : 0;
+    const detail = noteLines(c.serviceNotes[key] ?? "").join(", ");
+    if (title || detail) lines.push(`• ${title || name}${count > 1 ? `, ${count} צלמים` : ""}${detail ? `: ${detail}` : ""}`);
+  }
+  if (c.extrasNote || c.extrasPrice > 0) lines.push(`• ${c.extrasNote || "תוספות"}`);
+  if (c.pickup) lines.push("• איסוף להר חוצבים");
+  if (getDiscountPercent(c) > 0) lines.push(`• מחיר אחרי ${getDiscountPercent(c)}% הנחה`);
+  if (getDiskCharge(c) > 0) lines.push(`• כונן קשיח`);
   if (c.clientType === "עסקי")
     lines.push(
       `• לפני מע״מ: ${money(c.fixedTotal > 0 ? c.fixedTotal / (1 + vatRateOf(c)) : getAfterDiscount(c) + getDiskCharge(c))}`,
@@ -3571,7 +3988,7 @@ function ClientScreen({
   history: ClientRecord[];
   onOpen: (id: string) => void;
   onNewQuote: () => void;
-  templates: { quote: string; contract: string };
+  templates: { quote: string; quoteNotes: string; contract: string };
   onUpdate: UpdateClient;
   onSend: SendMessage;
   onEdit: () => void;
@@ -3637,6 +4054,7 @@ function ClientScreen({
           {(c.contactName || c.email) && <Row wrap label="איש קשר" value={contactText(c)} />}
           {c.sourceFile && crewText(c) && c.stillPrice + c.videoPrice === 0 && <Row wrap label="צלמים" value={crewText(c)} />}
           {c.hours && <Row wrap label="שעות" value={c.hours} />}
+          {c.location && <Row wrap label="מיקום" value={c.location} />}
           {c.clientType === "פרטי" && c.creditTerms && <Row wrap label="תנאי תשלום" value={c.creditTerms} />}
           {c.stillPhotographers * c.stillPrice > 0 && (
             <Row label={`סטילס (צלמים: ${c.stillPhotographers})`} value={money(c.stillPhotographers * c.stillPrice)} />
@@ -3644,9 +4062,23 @@ function ClientScreen({
           {c.videoPhotographers * c.videoPrice > 0 && (
             <Row label={`וידאו (צלמים: ${c.videoPhotographers})`} value={money(c.videoPhotographers * c.videoPrice)} />
           )}
+          {c.livePrice > 0 && <Row label="שידור לייב" value={money(c.livePrice)} />}
+          {c.eventPrice > 0 && <Row label="שעות אירוע" value={money(c.eventPrice)} />}
           {c.editingPrice > 0 && <Row label="עריכה" value={money(c.editingPrice)} />}
           {(c.extrasNote || c.extrasPrice > 0) && <Row label={c.extrasNote || "תוספות"} value={money(c.extrasPrice)} />}
-          {c.discountPercent > 0 && <Row label={`אחרי הנחה של ${c.discountPercent}%`} value={money(getAfterDiscount(c))} />}
+          {quotedServices(c).map(
+            ({ key, name }) =>
+              c.serviceNotes[key]?.trim() && (
+                <Row key={key} wrap label={`פירוט, ${name}`} value={noteLines(c.serviceNotes[key] ?? "").join(", ")} />
+              ),
+          )}
+          {c.pickup && <Row label="איסוף להר חוצבים" value={c.pickupPrice > 0 ? money(c.pickupPrice) : "כלול"} />}
+          {getDiscountPercent(c) > 0 && (
+            <Row
+              label={`אחרי הנחה של ${getDiscountPercent(c)}% (${money(getSubtotal(c) - getAfterDiscount(c))})`}
+              value={money(getAfterDiscount(c))}
+            />
+          )}
           {getDiskCharge(c) > 0 && <Row label="כונן קשיח" value={money(getDiskCharge(c))} />}
           {c.clientType === "עסקי" && (
             <Row
@@ -3666,7 +4098,7 @@ function ClientScreen({
                   title: "שליחת הצעת מחיר",
                   phone: c.phone,
                   text: buildQuote(c, templates.quote),
-                  pdf: quotePdf(c, templates.quote),
+                  pdf: quotePdf(c, templates.quoteNotes),
                 })
               }
               className={darkBtn}
@@ -4052,7 +4484,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
   const newQuoteFor = (c: ClientRecord) =>
     setForm({
       client: {
-        ...emptyClient(),
+        ...newQuote(),
         name: c.name,
         phone: c.phone,
         clientType: c.clientType,
@@ -4063,7 +4495,12 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
         stillPrice: c.stillPrice,
         videoPhotographers: c.videoPhotographers,
         videoPrice: c.videoPrice,
+        livePrice: c.livePrice,
+        eventPrice: c.eventPrice,
         editingPrice: c.editingPrice,
+        chosenServices: quotedServices(c).length > 0 ? quotedServices(c).map(({ key }) => key) : ["stills"],
+        quoteVat: c.quoteVat,
+        hiddenNotes: c.hiddenNotes,
       },
       isNew: true,
     });
@@ -4227,8 +4664,8 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
       showDate(c.eventDate),
       c.stillPhotographers,
       c.videoPhotographers,
-      c.editingPrice + c.extrasPrice,
-      c.discountPercent,
+      c.livePrice + c.eventPrice + c.editingPrice + c.extrasPrice + (c.pickup ? c.pickupPrice : 0),
+      getDiscountPercent(c),
       getAfterDiscount(c),
       getTotal(c),
       getPaid(c),
@@ -4381,6 +4818,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
           <ClientForm
             key={`form-${form.client.id}`}
             initial={form.client}
+            notes={data.quoteNotes}
             isNew={form.isNew}
             onSave={saveClient}
             onDraft={onDraft}
@@ -4434,7 +4872,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                 ? clients.filter((x) => x.id !== openedClient.id && x.eventDate === openedClient.eventDate).map((x) => x.name)
                 : []
             }
-            templates={{ quote: data.quoteTemplate, contract: data.contractTemplate }}
+            templates={{ quoteNotes: data.quoteNotes, quote: data.quoteTemplate, contract: data.contractTemplate }}
             onUpdate={(patch) => updateClient(openedClient.id, patch)}
             onSend={setMessage}
             onEdit={() => editClient(openedClient)}
@@ -4463,7 +4901,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                   <HelpButton topic="all" light />
                   <button
                     type="button"
-                    onClick={() => setForm({ client: emptyClient(), isNew: true })}
+                    onClick={() => setForm({ client: newQuote(), isNew: true })}
                     className={`${button} bg-white text-[#2A1052] shrink-0`}
                   >
                     + לקוח חדש
@@ -4528,7 +4966,7 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                   today={today}
                   onOpen={openClient}
                   onSend={setMessage}
-                  onNew={() => setForm({ client: emptyClient(), isNew: true })}
+                  onNew={() => setForm({ client: newQuote(), isNew: true })}
                 />
               )}
 
@@ -4943,7 +5381,15 @@ export default function App({ demo, saveAs = downloadBlob, askAI }: { demo?: App
                       השינויים נשמרים לבד. השדות האלה מתמלאים לפי הלקוח: <strong>{TEMPLATE_FIELDS}</strong>
                     </p>
                     <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                      <Field label="סיום הצעת המחיר (אחרי פירוט המחיר)">
+                      <Field label="הערות קבועות בדף הצעת המחיר, שורה לכל הערה">
+                        <textarea
+                          rows={9}
+                          value={data.quoteNotes}
+                          onChange={(e) => update({ quoteNotes: e.target.value })}
+                          className={fieldClass}
+                        />
+                      </Field>
+                      <Field label="סיום הצעת המחיר כשהיא נשלחת כטקסט">
                         <textarea
                           rows={7}
                           value={data.quoteTemplate}

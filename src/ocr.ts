@@ -74,7 +74,8 @@ const prepare = async (image: Blob) => {
         if (near >= 0 && near < gray.length) gray[near] = 255;
       }
   }
-  for (let i = 0; i < gray.length; i++) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = gray[i];
+  // רקע צבעוני בהיר הופך ללבן. אחרת כתב על פס צבעוני לא נקרא
+  for (let i = 0; i < gray.length; i++) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = Math.min(255, (gray[i] * 255) / 200);
   ctx.putImageData(pixels, 0, 0);
   return canvas;
 };
@@ -105,12 +106,17 @@ const merge = (hebrew: Word[], english: Word[]) => {
       return x >= x0 - 6 && x <= x1 + 6 && y >= y0 - 10 && y <= y1 + 10;
     };
     const under = words.filter(covers);
+    // "עד2" או "ל14" הם מילה אחת בעברית. הספרה כבר נמצאת בה, ואסור להוסיף אותה שוב
+    const center = (x0 + x1) / 2;
+    const inside = ({ text, bbox: b }: Word) =>
+      /[א-ת][^א-ת]*\d/.test(text) && center >= b.x0 && center <= b.x1 && Math.abs(b.y0 + b.y1 - y0 - y1) < 2 * (b.y1 - b.y0);
+    if (!price && IS_NUMBER.test(found.text) && words.some(inside)) continue;
     if (under.some((w) => /[א-ת].*[א-ת]/.test(w.text) && !IS_EMAIL.test(found.text))) continue;
     const currency = under.some((w) => w.text.includes("₪")) ? " ₪" : "";
     words = words.filter((w) => !covers(w));
     words.push({ ...found, text: found.text + currency });
   }
-  return words;
+  return words.map((w) => ({ ...w, text: w.text.replace(/(^|:)עד(\d)/, "$1 עד $2").trim() }));
 };
 
 // המנוע נשאר פתוח בין קובץ לקובץ, ונסגר בסוף הייבוא
